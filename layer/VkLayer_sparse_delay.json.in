@@ -1,0 +1,19 @@
+{
+    "file_format_version": "1.1.2",
+    "layer": {
+        "name": "VK_LAYER_SPARSE_DELAY_deferred",
+        "type": "GLOBAL",
+        "library_path": "@SPARSE_DELAY_LIBRARY_PATH@",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "Defers deallocation of sparse-bound resources and coalesces sparse memory binds",
+        "functions": {
+            "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "vkGetDeviceProcAddr",
+            "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+        },
+        "disable_environment": {
+            "SPARSE_DELAY_DISABLE": "1"
+        }
+    }
+}
