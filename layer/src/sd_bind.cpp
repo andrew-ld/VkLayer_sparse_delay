@@ -143,17 +143,58 @@ void recyclePendingReleaseLocked(DeviceState* ds, PendingRelease& pr) {
 void appendUnbindRun(Tracker* t, uint32_t firstPage, uint32_t pageCount,
                      std::vector<VkSparseMemoryBind>& binds, std::vector<BufGroup>& groups,
                      uint32_t& ops) {
-    VkSparseMemoryBind b{};
-    b.resourceOffset = VkDeviceSize(firstPage) * t->pageSize;
-    b.size = VkDeviceSize(pageCount) * t->pageSize;
-    b.memory = VK_NULL_HANDLE;
-    if (groups.empty() || groups.back().buffer != t->buffer)
-        groups.push_back(BufGroup{t->buffer, uint32_t(binds.size()), 0});
-    binds.push_back(b);
-    groups.back().count++;
-    ops++;
+    const VkDeviceSize offset = VkDeviceSize(firstPage) * t->pageSize;
+    const VkDeviceSize size = VkDeviceSize(pageCount) * t->pageSize;
+    // Coalesce with the previous run when adjacent RetainedRanges continue the same buffer.
+    bool merged = false;
+    if (!groups.empty() && groups.back().buffer == t->buffer) {
+        VkSparseMemoryBind& prev = binds.back();
+        if (prev.resourceOffset + prev.size == offset) {
+            prev.size += size;
+            merged = true;
+        }
+    }
+    if (!merged) {
+        VkSparseMemoryBind b{};
+        b.resourceOffset = offset;
+        b.size = size;
+        b.memory = VK_NULL_HANDLE;
+        if (groups.empty() || groups.back().buffer != t->buffer)
+            groups.push_back(BufGroup{t->buffer, uint32_t(binds.size()), 0});
+        binds.push_back(b);
+        groups.back().count++;
+        ops++;
+    }
     for (uint32_t p = firstPage; p < firstPage + pageCount; ++p)
         t->markReleased(p);
+}
+
+void appendImageUnbindRun(VkImage image, uint32_t aspect, uint32_t mip, uint32_t layer,
+                          VkOffset3D off, VkExtent3D ext, ReleaseScratch& out, uint32_t& ops) {
+    // Coalesce with the previous run when adjacent RetainedRanges continue the same tile row.
+    if (!out.imageGroups.empty() && out.imageGroups.back().image == image) {
+        VkSparseImageMemoryBind& prev = out.imageBinds.back();
+        if (prev.subresource.aspectMask == aspect && prev.subresource.mipLevel == mip &&
+            prev.subresource.arrayLayer == layer && prev.offset.y == off.y &&
+            prev.offset.z == off.z && prev.extent.height == ext.height &&
+            prev.extent.depth == ext.depth &&
+            int64_t(prev.offset.x) + int64_t(prev.extent.width) == int64_t(off.x)) {
+            prev.extent.width += ext.width;
+            return;
+        }
+    }
+    VkSparseImageMemoryBind b{};
+    b.subresource.aspectMask = aspect;
+    b.subresource.mipLevel = mip;
+    b.subresource.arrayLayer = layer;
+    b.offset = off;
+    b.extent = ext;
+    b.memory = VK_NULL_HANDLE;
+    if (out.imageGroups.empty() || out.imageGroups.back().image != image)
+        out.imageGroups.push_back(ImgGroup{image, uint32_t(out.imageBinds.size()), 0});
+    out.imageBinds.push_back(b);
+    out.imageGroups.back().count++;
+    ops++;
 }
 
 // Caller holds ds->mtx.
@@ -182,6 +223,7 @@ bool rangeHasLiveMatch(const Tracker* t, const BindRecord& expected, uint32_t fi
 // Removes dead entries from ds->retained while another tile keeps retainedBytes > 0.
 // Caller holds ds->mtx.
 void compactRetainedLocked(DeviceState* ds) {
+    ds->stats.retainedCompactions.fetch_add(1, std::memory_order_relaxed);
     size_t kept = 0;
     for (size_t i = 0; i < ds->retained.size(); ++i) {
         const RetainedRange& r = ds->retained[i];
@@ -201,11 +243,32 @@ void compactRetainedLocked(DeviceState* ds) {
     ds->retained.resize(kept);
 }
 
-void releaseRetainedLocked(DeviceState* ds, int clockSlot, ReleaseScratch& out) {
+// Estimates GPU-safe live retained bytes up to minBatch.  Caller holds ds->mtx.
+VkDeviceSize safeRetainedBytesUpToLocked(const DeviceState* ds, uint64_t safeBefore,
+                                         VkDeviceSize minBatch) {
+    VkDeviceSize est = 0;
+    for (const RetainedRange& r : ds->retained) {
+        if (r.pageCount == 0) continue;
+        if (r.stamp >= safeBefore) break;
+        auto tit = ds->trackerById.find(r.trackerId);
+        if (tit == ds->trackerById.end()) continue;
+        est += VkDeviceSize(r.pageCount) * tit->second->pageByteSize();
+        if (est >= minBatch) return est;
+    }
+    return est;
+}
+
+struct ReleaseTotals {
+    VkDeviceSize bytes = 0;
+    uint64_t tiles = 0;
+};
+
+ReleaseTotals releaseRetainedLocked(DeviceState* ds, int clockSlot, VkDeviceSize targetBytes,
+                                    uint64_t safeBefore, ReleaseScratch& out) {
     constexpr uint32_t kMaxOpsPerRelease = 8192;
     uint32_t ops = 0;
     bool tombstoned = false;
-    const uint64_t safeBefore = ds->clock.safeBound();
+    ReleaseTotals totals;
 
     auto pinForRelease = [&](VkDeviceMemory mem) {
         if (mem == VK_NULL_HANDLE) return;
@@ -229,7 +292,7 @@ void releaseRetainedLocked(DeviceState* ds, int clockSlot, ReleaseScratch& out) 
 
     auto scanPass = [&](bool sameQueueOnly) {
         size_t i = 0;
-        while (i < ds->retained.size() && ds->retainedBytes > ds->cfg.retainedBudget &&
+        while (i < ds->retained.size() && ds->retainedBytes > targetBytes &&
                ops < kMaxOpsPerRelease) {
             RetainedRange& r = ds->retained[i];
             if (r.pageCount == 0) {
@@ -251,7 +314,7 @@ void releaseRetainedLocked(DeviceState* ds, int clockSlot, ReleaseScratch& out) 
             }
             std::lock_guard<SpinLock> tlk(t->mtx);
             const VkDeviceSize beforeRetained = t->retainedBytes;
-            const uint32_t opsBefore = ops;
+            const uint64_t tilesBefore = totals.tiles;
             bool complete = true;
             if (!t->isImage) {
                 const uint32_t end = r.firstPage + r.pageCount;
@@ -261,6 +324,7 @@ void releaseRetainedLocked(DeviceState* ds, int clockSlot, ReleaseScratch& out) 
                     if (!runLen) return;
                     pinForRelease(r.expected.memory);
                     appendUnbindRun(t, runStart, runLen, out.bufferBinds, out.bufferGroups, ops);
+                    totals.tiles += runLen;
                     runLen = 0;
                 };
                 for (uint32_t p = r.firstPage; p < end; ++p) {
@@ -279,38 +343,61 @@ void releaseRetainedLocked(DeviceState* ds, int clockSlot, ReleaseScratch& out) 
                 if (complete) flush();
             } else {
                 const uint32_t end = r.firstPage + r.pageCount;
+                const uint32_t aspect =
+                    r.expected.aspectMask ? r.expected.aspectMask : t->aspectMask;
+                bool hasRun = false;
+                uint32_t runMip = 0, runLayer = 0, runY = 0, runZ = 0, runNextX = 0;
+                VkOffset3D runOff{};
+                VkExtent3D runExt{};
+                auto flushImageRun = [&]() {
+                    if (!hasRun) return;
+                    pinForRelease(r.expected.memory);
+                    appendImageUnbindRun(t->image, aspect, runMip, runLayer, runOff, runExt, out,
+                                         ops);
+                    hasRun = false;
+                };
                 for (uint32_t p = r.firstPage; p < end; ++p) {
-                    if (!t->matches(r.expected, p)) continue;
-                    if (ops >= kMaxOpsPerRelease) {
-                        complete = false;
-                        break;
+                    if (!t->matches(r.expected, p)) {
+                        flushImageRun();
+                        continue;
                     }
                     uint32_t mip = 0, layer = 0, x = 0, y = 0, z = 0;
-                    if (!t->decodeTile(p, &mip, &layer, &x, &y, &z)) continue;
+                    if (!t->decodeTile(p, &mip, &layer, &x, &y, &z)) {
+                        flushImageRun();
+                        continue;
+                    }
                     VkOffset3D off{};
                     VkExtent3D ext{};
                     t->tileGeometry(mip, x, y, z, &off, &ext);
-                    pinForRelease(r.expected.memory);
-                    VkSparseImageMemoryBind b{};
-                    b.subresource.aspectMask =
-                        r.expected.aspectMask ? r.expected.aspectMask : t->aspectMask;
-                    b.subresource.mipLevel = mip;
-                    b.subresource.arrayLayer = layer;
-                    b.offset = off;
-                    b.extent = ext;
-                    b.memory = VK_NULL_HANDLE;
-                    if (out.imageGroups.empty() || out.imageGroups.back().image != t->image) {
-                        ImgGroup g{t->image, uint32_t(out.imageBinds.size()), 0};
-                        out.imageGroups.push_back(g);
+                    const bool contiguous =
+                        hasRun && mip == runMip && layer == runLayer && y == runY && z == runZ &&
+                        x == runNextX && ext.height == runExt.height && ext.depth == runExt.depth;
+                    if (!contiguous) {
+                        flushImageRun();
+                        if (ops >= kMaxOpsPerRelease) {
+                            complete = false;
+                            break;
+                        }
+                        hasRun = true;
+                        runMip = mip;
+                        runLayer = layer;
+                        runY = y;
+                        runZ = z;
+                        runNextX = x + 1;
+                        runOff = off;
+                        runExt = ext;
+                    } else {
+                        runExt.width += ext.width;
+                        runNextX = x + 1;
                     }
-                    out.imageBinds.push_back(b);
-                    out.imageGroups.back().count++;
-                    ops++;
                     t->markReleasedTile(p, mip, layer, off, ext);
+                    totals.tiles++;
                 }
+                flushImageRun();
             }
-            if (ops > opsBefore) noteResource(t);
+            if (totals.tiles > tilesBefore) noteResource(t);
             const VkDeviceSize released = subSat(beforeRetained, t->retainedBytes);
+            totals.bytes += released;
             ds->retainedBytes = subSat(ds->retainedBytes, released);
 
             if (complete) {
@@ -326,14 +413,16 @@ void releaseRetainedLocked(DeviceState* ds, int clockSlot, ReleaseScratch& out) 
     // Prefer releasing entries originally unbound on this queue so queue order
     // serializes against future binds without cross-queue fence waits.
     scanPass(true);
-    if (ds->retainedBytes > ds->cfg.retainedBudget && ops < kMaxOpsPerRelease) scanPass(false);
+    if (ds->retainedBytes > targetBytes && ops < kMaxOpsPerRelease) scanPass(false);
 
     ds->retainedBytesAtomic.store(ds->retainedBytes, std::memory_order_relaxed);
-    if (!tombstoned) return;
-    size_t kept = 0;
-    for (size_t k = 0; k < ds->retained.size(); ++k)
-        if (ds->retained[k].pageCount != 0) ds->retained[kept++] = ds->retained[k];
-    ds->retained.resize(kept);
+    if (tombstoned) {
+        size_t kept = 0;
+        for (size_t k = 0; k < ds->retained.size(); ++k)
+            if (ds->retained[k].pageCount != 0) ds->retained[kept++] = ds->retained[k];
+        ds->retained.resize(kept);
+    }
+    return totals;
 }
 
 void recordTouched(Scratch& s, uint64_t trackerId, VkDeviceSize prevRetained) {
@@ -424,6 +513,7 @@ void waitCrossQueueReleasesLocked(DeviceState* ds, int clockSlot, uint32_t bindI
             if (overlap) waitFences.push_back(pr.fence);
         }
         if (waitFences.empty() || !ds->drv.WaitForFences) break;
+        ds->stats.releaseWaits.fetch_add(1, std::memory_order_relaxed);
         lk.unlock();
         const VkResult wr = ds->drv.WaitForFences(ds->device, uint32_t(waitFences.size()),
                                                   waitFences.data(), VK_TRUE, UINT64_MAX);
@@ -550,14 +640,15 @@ void noteOpaqueBinds(const VkBindSparseInfo& in, const Scratch& s, size_t tracke
     }
 }
 
-void invalidateDeviceGroupBatch(const VkBindSparseInfo& in, Scratch& s, size_t bufBase,
-                                size_t imgBase, size_t opaqueBase) {
+void invalidateDeviceGroupBatch(DeviceState* ds, const VkBindSparseInfo& in, Scratch& s,
+                                size_t bufBase, size_t imgBase, size_t opaqueBase) {
     auto invalidateWithBinds = [&](Tracker* t, uint32_t bindCount, const auto* binds) {
         if (!t) return;
         std::lock_guard<SpinLock> tlk(t->mtx);
         const VkDeviceSize before = t->retainedBytes;
         recordTouched(s, t->id, before);
         t->invalidateAll();
+        ds->stats.trackerInvalidations.fetch_add(1, std::memory_order_relaxed);
         s.retainedDelta += int64_t(t->retainedBytes) - int64_t(before);
         for (uint32_t k = 0; k < bindCount; ++k)
             t->noteUntrackedBind(binds[k].memory);
@@ -741,8 +832,9 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
     s.opaqueTrackers.reserve(totalOpaqueInfos);
 
     const bool hasTrackers = (totalBufferInfos | totalImageInfos | totalOpaqueInfos) != 0;
+    const bool fastPath = resolveTrackersFast(ds, bindInfoCount, pBindInfo, hasTrackers, s);
     std::vector<DeferredResDestroy> resReady;
-    if (!resolveTrackersFast(ds, bindInfoCount, pBindInfo, hasTrackers, s)) {
+    if (!fastPath) {
         s.bufTrackers.clear();
         s.imgTrackers.clear();
         s.opaqueTrackers.clear();
@@ -769,7 +861,7 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
         VkBindSparseInfo& out = s.infos[i];
         out = in;
         if (hasDeviceGroupBindInfo(in)) {
-            invalidateDeviceGroupBatch(in, s, bufBase, imgBase, opaqueBase);
+            invalidateDeviceGroupBatch(ds, in, s, bufBase, imgBase, opaqueBase);
         } else {
             dropped += filterBufferBinds(ds, in, out, s, bufBase);
             dropped += filterImageBinds(ds, in, out, s, imgBase);
@@ -809,6 +901,8 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
         // retries are forwarded, and drop their pre-batch retained bytes.
         HotStatStripe& hs = ds->stats.local();
         hs.bindCalls.fetch_add(1, std::memory_order_relaxed);
+        hs.bindsSubmitted.fetch_add(1, std::memory_order_relaxed);
+        if (fastPath) hs.bindFastPath.fetch_add(1, std::memory_order_relaxed);
         hs.filterCalls.fetch_add(s.filtered, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lk(ds->mtx);
         SmallIdSet seen;
@@ -819,6 +913,7 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
             Tracker* t = tit->second;
             std::lock_guard<SpinLock> tlk(t->mtx);
             t->invalidateAll();
+            ds->stats.trackerInvalidations.fetch_add(1, std::memory_order_relaxed);
             ds->retainedBytes = subSat(ds->retainedBytes, tt.prevRetained);
         }
         if (ds->retainedBytes == 0) ds->retained.clear();
@@ -862,7 +957,11 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
     HotStatStripe& hs = ds->stats.local();
     hs.filterCalls.fetch_add(s.filtered, std::memory_order_relaxed);
     hs.bindCalls.fetch_add(1, std::memory_order_relaxed);
-    hs.bindsSubmitted.fetch_add(1, std::memory_order_relaxed);
+    if (skipDriver)
+        hs.bindsSkipped.fetch_add(1, std::memory_order_relaxed);
+    else
+        hs.bindsSubmitted.fetch_add(1, std::memory_order_relaxed);
+    if (fastPath) hs.bindFastPath.fetch_add(1, std::memory_order_relaxed);
     if (dropped != 0) hs.bindsDropped.fetch_add(dropped, std::memory_order_relaxed);
 
     releaseRetained(ds, queue, clockSlot);
@@ -882,6 +981,7 @@ void releaseRetained(DeviceState* ds, VkQueue queue, int clockSlot) {
     ReleaseScratch& r = releaseTls();
     r.clear();
     VkFence releaseFence = VK_NULL_HANDLE;
+    ReleaseTotals released;
     std::vector<DeferredResDestroy> resReady;
     {
         std::lock_guard<std::mutex> lk(ds->mtx);
@@ -891,25 +991,37 @@ void releaseRetained(DeviceState* ds, VkQueue queue, int clockSlot) {
         if (!ds->cfg.deferUnbind || ds->retainedBytes <= ds->cfg.retainedBudget) {
             if (resReady.empty()) return;
         } else {
-            releaseFence = acquireReleaseFenceLocked(ds);
-            if (releaseFence != VK_NULL_HANDLE) {
-                syncReleaseBusyCountLocked(ds, 1);
-                releaseRetainedLocked(ds, clockSlot, r);
-                if (r.bufferBinds.empty() && r.imageBinds.empty()) {
-                    ds->freeReleaseFences.push_back(releaseFence);
-                    releaseFence = VK_NULL_HANDLE;
-                } else {
-                    addBusyHandlesLocked(ds->releaseBusyBuffers, r.bufferKeys);
-                    addBusyHandlesLocked(ds->releaseBusyImages, r.imageKeys);
-                    ds->activeReleaseSubmits++;
+            const VkDeviceSize budget = ds->cfg.retainedBudget;
+            const VkDeviceSize target = pressureDrainTarget(budget);
+            const VkDeviceSize minBatch = ds->retainedBytes > pressureHardCeiling(budget)
+                                              ? VkDeviceSize{1}
+                                              : pressureMinBatch(budget);
+            const uint64_t safeBefore = ds->clock.safeBound();
+            const VkDeviceSize safeEst = safeRetainedBytesUpToLocked(ds, safeBefore, minBatch);
+            if (safeEst >= minBatch && safeEst > 0) {
+                releaseFence = acquireReleaseFenceLocked(ds);
+                if (releaseFence != VK_NULL_HANDLE) {
+                    syncReleaseBusyCountLocked(ds, 1);
+                    released = releaseRetainedLocked(ds, clockSlot, target, safeBefore, r);
+                    if (r.bufferBinds.empty() && r.imageBinds.empty()) {
+                        ds->freeReleaseFences.push_back(releaseFence);
+                        releaseFence = VK_NULL_HANDLE;
+                    } else {
+                        addBusyHandlesLocked(ds->releaseBusyBuffers, r.bufferKeys);
+                        addBusyHandlesLocked(ds->releaseBusyImages, r.imageKeys);
+                        ds->activeReleaseSubmits++;
+                    }
+                    syncReleaseBusyCountLocked(ds);
                 }
-                syncReleaseBusyCountLocked(ds);
+            } else if (safeEst > 0) {
+                ds->stats.releaseSoftDeferred.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
     destroyDeferredResources(ds, resReady);
     if (releaseFence == VK_NULL_HANDLE) return;
 
+    const uint64_t releaseOpCount = uint64_t(r.bufferBinds.size() + r.imageBinds.size());
     r.bufferInfos.reserve(r.bufferGroups.size());
     for (const BufGroup& g : r.bufferGroups) {
         VkSparseBufferMemoryBindInfo bi{};
@@ -956,6 +1068,9 @@ void releaseRetained(DeviceState* ds, VkQueue queue, int clockSlot) {
             ds->pendingReleaseCount.store(uint32_t(ds->pendingReleases.size()),
                                           std::memory_order_relaxed);
             ds->stats.releases++;
+            ds->stats.releaseOps.fetch_add(releaseOpCount, std::memory_order_relaxed);
+            ds->stats.releaseTiles.fetch_add(released.tiles, std::memory_order_relaxed);
+            ds->stats.releasedBytes.fetch_add(released.bytes, std::memory_order_relaxed);
         } else {
             // Submit failed: release handle busy marks and fence, keep r.memKeys
             // attached in memTrackers, and invalidate touched trackers so future
@@ -970,6 +1085,7 @@ void releaseRetained(DeviceState* ds, VkQueue queue, int clockSlot) {
                 std::lock_guard<SpinLock> tlk(t->mtx);
                 const VkDeviceSize prev = t->retainedBytes;
                 t->invalidateAll();
+                ds->stats.trackerInvalidations.fetch_add(1, std::memory_order_relaxed);
                 ds->retainedBytes = subSat(ds->retainedBytes, prev);
             }
             if (ds->retainedBytes == 0) ds->retained.clear();

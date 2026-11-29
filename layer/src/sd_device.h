@@ -117,11 +117,15 @@ struct DeferredResDestroy {
 // one shared cache line on every bind or allocation.
 struct alignas(64) HotStatStripe {
     std::atomic<uint64_t> allocations{0};
-    std::atomic<uint64_t> bindsSubmitted{0};
-    std::atomic<uint64_t> bindsDropped{0};
+    std::atomic<uint64_t> frees{0};
     std::atomic<uint64_t> bindCalls{0};
+    std::atomic<uint64_t> bindsSubmitted{0};
+    std::atomic<uint64_t> bindsSkipped{0};
+    std::atomic<uint64_t> bindFastPath{0};
+    std::atomic<uint64_t> bindsDropped{0};
     std::atomic<uint64_t> filterCalls{0};
 };
+static_assert(sizeof(HotStatStripe) == 64, "HotStatStripe must fit in one cache line");
 
 // Atomics: the statistics line is written from the present thread.
 struct Stats {
@@ -136,14 +140,31 @@ struct Stats {
     }
     HotStatStripe& local() { return hot[stripeIndex()]; }
 
+    std::atomic<uint64_t> allocNonCacheable{0};
     std::atomic<uint64_t> memoryReused{0};
+    std::atomic<VkDeviceSize> reusedBytes{0};
     std::atomic<uint64_t> memoryQuarantined{0};
     std::atomic<uint64_t> memoryFreedEarly{0};
+    std::atomic<VkDeviceSize> freedEarlyBytes{0};
+    std::atomic<uint64_t> evictBatches{0};
+    std::atomic<uint64_t> evictMultiBatches{0};
+    std::atomic<uint64_t> evictMaxBatch{0};
+    std::atomic<uint64_t> evictSoftDeferred{0};
+    std::atomic<uint64_t> oomRetries{0};
     std::atomic<uint64_t> unbindsRetained{0};
+    std::atomic<uint64_t> releases{0};
+    std::atomic<uint64_t> releaseOps{0};
+    std::atomic<uint64_t> releaseTiles{0};
+    std::atomic<VkDeviceSize> releasedBytes{0};
+    std::atomic<uint64_t> releaseSoftDeferred{0};
+    std::atomic<uint64_t> releaseWaits{0};
+    std::atomic<uint64_t> retainedCompactions{0};
+    std::atomic<uint64_t> resourceCreates{0};
+    std::atomic<uint64_t> resourceDestroys{0};
     std::atomic<uint64_t> resourcesResurrected{0};
     std::atomic<uint64_t> resourcesDestroyDeferred{0};
-    std::atomic<uint64_t> releases{0};
     std::atomic<uint64_t> trackerMissing{0};
+    std::atomic<uint64_t> trackerInvalidations{0};
     std::atomic<VkDeviceSize> peakQuarantine{0};
     std::atomic<VkDeviceSize> peakRetained{0};
 };

@@ -42,6 +42,30 @@ inline VkDeviceSize mbToBytes(uint64_t mb) {
     return VkDeviceSize(mb) << 20;
 }
 
+// Low-watermark drain target when a budget is exceeded (12.5% band, capped at
+// 256 MB) so pressure drains a contiguous batch instead of drip-evicting.
+inline VkDeviceSize pressureDrainTarget(VkDeviceSize budget) {
+    constexpr VkDeviceSize kMaxHysteresis = 256ull << 20;
+    VkDeviceSize band = budget / 8;
+    if (band > kMaxHysteresis) band = kMaxHysteresis;
+    return budget - band;
+}
+
+// Minimum safe bytes worth draining in one batch while under soft pressure
+// (between budget and budget + hysteresis band).
+inline VkDeviceSize pressureMinBatch(VkDeviceSize budget) {
+    constexpr VkDeviceSize kMaxMinBatch = 32ull << 20;
+    VkDeviceSize batch = budget / 32;
+    if (batch > kMaxMinBatch) batch = kMaxMinBatch;
+    return batch;
+}
+
+// Hard pressure ceiling above which safe entries drain regardless of minBatch.
+inline VkDeviceSize pressureHardCeiling(VkDeviceSize budget) {
+    const VkDeviceSize band = budget - pressureDrainTarget(budget);
+    return (UINT64_MAX - budget >= band) ? (budget + band) : UINT64_MAX;
+}
+
 // --------------------------------------------------------------- hash and math
 
 // XXH3 over n bytes; h seeds it, so calls chain into one key.

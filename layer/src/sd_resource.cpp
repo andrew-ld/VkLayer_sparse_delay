@@ -329,6 +329,7 @@ VkResult dCreateImage(DeviceState* ds, const VkImageCreateInfo* ci,
             VkImage hit = c.image;
             const size_t slot = it->second;
             ds->images[keyOf(hit)] = std::move(c.imageDesc);
+            ds->stats.resourceCreates++;
             ds->stats.resourcesResurrected++;
             c = CachedRes{};
             ds->cacheIndex.erase(it);
@@ -371,6 +372,7 @@ VkResult dCreateImage(DeviceState* ds, const VkImageCreateInfo* ci,
 
     std::lock_guard<std::mutex> lk(ds->mtx);
     ds->images[keyOf(*out)] = std::move(desc);
+    ds->stats.resourceCreates++;
     return r;
 }
 
@@ -393,6 +395,7 @@ void dDestroyImage(DeviceState* ds, VkImage image, const VkAllocationCallbacks* 
         auto it = ds->images.find(keyOf(image));
         if (it != ds->images.end()) {
             found = true;
+            ds->stats.resourceDestroys++;
             desc = std::move(it->second);
             ds->images.erase(it);
             mapped = dropTracker(ds, keyOf(image), true);
@@ -440,6 +443,7 @@ VkResult dCreateBuffer(DeviceState* ds, const VkBufferCreateInfo* ci,
             VkBuffer hit = c.buffer;
             const size_t slot = it->second;
             ds->buffers[keyOf(hit)] = std::move(c.bufferDesc);
+            ds->stats.resourceCreates++;
             ds->stats.resourcesResurrected++;
             c = CachedRes{};
             ds->cacheIndex.erase(it);
@@ -462,6 +466,7 @@ VkResult dCreateBuffer(DeviceState* ds, const VkBufferCreateInfo* ci,
 
     std::lock_guard<std::mutex> lk(ds->mtx);
     ds->buffers[keyOf(*out)] = std::move(desc);
+    ds->stats.resourceCreates++;
     return r;
 }
 
@@ -484,6 +489,7 @@ void dDestroyBuffer(DeviceState* ds, VkBuffer buffer, const VkAllocationCallback
         auto it = ds->buffers.find(keyOf(buffer));
         if (it != ds->buffers.end()) {
             found = true;
+            ds->stats.resourceDestroys++;
             desc = std::move(it->second);
             ds->buffers.erase(it);
             mapped = dropTracker(ds, keyOf(buffer), false);

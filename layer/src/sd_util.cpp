@@ -20,7 +20,7 @@ namespace sdelay {
 
 void logMsg(const Config& cfg, const char* fmt, ...) {
     if (!cfg.log) return;
-    char buf[1024];
+    char buf[1536];
     int pos = snprintf(buf, sizeof(buf), "[sparse-delay] ");
     if (pos < 0) return;
     if (size_t(pos) < sizeof(buf)) {

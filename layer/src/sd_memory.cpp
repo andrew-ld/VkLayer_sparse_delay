@@ -43,7 +43,7 @@ AllocParsed parseAlloc(const VkMemoryAllocateInfo* info) {
 }
 
 // Caller holds memMtx.
-bool referencedByTracker(DeviceState* ds, VkDeviceMemory memory) {
+bool referencedByTracker(const DeviceState* ds, VkDeviceMemory memory) {
     auto it = ds->memTrackers.find(keyOf(memory));
     return it != ds->memTrackers.end() && it->second != 0;
 }
@@ -113,6 +113,7 @@ void evictOneLocked(DeviceState* ds, std::unordered_map<uint64_t, MemoryRec>::it
     if (rec.customAlloc) ds->customAllocCount.fetch_sub(1, std::memory_order_relaxed);
     ds->quarantineBytes.fetch_sub(rec.size, std::memory_order_relaxed);
     ds->stats.memoryFreedEarly++;
+    ds->stats.freedEarlyBytes.fetch_add(rec.size, std::memory_order_relaxed);
     PendingFree p;
     p.memory = h;
     p.hasAlloc = rec.hasAlloc;
@@ -121,10 +122,35 @@ void evictOneLocked(DeviceState* ds, std::unordered_map<uint64_t, MemoryRec>::it
     ds->mem.erase(it);
 }
 
+// Sums safe unreferenced quarantine bytes up to minBatch.  Caller holds mtx and memMtx.
+VkDeviceSize safeQuarantineBytesUpToLocked(const DeviceState* ds, uint64_t safeBefore,
+                                           VkDeviceSize minBatch) {
+    VkDeviceSize ready = 0;
+    for (VkDeviceMemory h : ds->quarantine) {
+        auto it = ds->mem.find(keyOf(h));
+        if (it == ds->mem.end() || !it->second.quarantined) continue;
+        if (it->second.stamp >= safeBefore) break;
+        if (referencedByTracker(ds, h)) continue;
+        ready += it->second.size;
+        if (ready >= minBatch) return ready;
+    }
+    return ready;
+}
+
 // Caller holds mtx and memMtx.  Always evicts safe unmapped non-cacheable
-// memories; evicts cacheable memories when forced or above quarantineBudget.
+// memories; drains cacheable quarantine in batches down to the low watermark
+// when forced or above quarantineBudget.
 void collectEvictLocked(DeviceState* ds, std::vector<PendingFree>& freeOut, bool force) {
     const uint64_t safeBefore = ds->clock.safeBound();
+    const size_t freeStart = freeOut.size();
+    auto finish = [&]() {
+        const uint64_t batch = uint64_t(freeOut.size() - freeStart);
+        if (batch == 0) return;
+        ds->stats.evictBatches.fetch_add(1, std::memory_order_relaxed);
+        if (batch >= 2) ds->stats.evictMultiBatches.fetch_add(1, std::memory_order_relaxed);
+        if (batch > ds->stats.evictMaxBatch.load(std::memory_order_relaxed))
+            ds->stats.evictMaxBatch.store(batch, std::memory_order_relaxed);
+    };
 
     // Pass 1: non-cacheable quarantine (separate list so normal allocations
     // never scan cacheable entries while a non-cacheable memory is pinned).
@@ -160,17 +186,38 @@ void collectEvictLocked(DeviceState* ds, std::vector<PendingFree>& freeOut, bool
     }
 
     // Pass 2: cacheable quarantine (only on force, budget overflow, or dirty pool entries).
-    if (!force && ds->quarantineBytes.load(std::memory_order_relaxed) <= ds->cfg.quarantineBudget &&
-        ds->dirtyPoolCount.load(std::memory_order_relaxed) == 0) {
+    const VkDeviceSize curQuarantine = ds->quarantineBytes.load(std::memory_order_relaxed);
+    const VkDeviceSize budget = ds->cfg.quarantineBudget;
+    const bool hasDirty = ds->dirtyPoolCount.load(std::memory_order_relaxed) != 0;
+    bool budgetDrain = force || curQuarantine > budget;
+    if (!budgetDrain && !hasDirty) {
+        finish();
         return;
+    }
+
+    const VkDeviceSize targetBytes = force ? VkDeviceSize{0} : pressureDrainTarget(budget);
+    if (!force && budgetDrain && curQuarantine <= pressureHardCeiling(budget)) {
+        const VkDeviceSize minBatch = pressureMinBatch(budget);
+        if (minBatch > 0) {
+            const VkDeviceSize ready = safeQuarantineBytesUpToLocked(ds, safeBefore, minBatch);
+            if (ready < minBatch) {
+                if (ready > 0) ds->stats.evictSoftDeferred.fetch_add(1, std::memory_order_relaxed);
+                budgetDrain = false;
+                if (!hasDirty) {
+                    finish();
+                    return;
+                }
+            }
+        }
     }
 
     size_t i = 0;
     bool removed = false;
     while (i < ds->quarantine.size()) {
-        const bool overBudget =
-            force || ds->quarantineBytes.load(std::memory_order_relaxed) > ds->cfg.quarantineBudget;
-        if (!overBudget && ds->dirtyPoolCount.load(std::memory_order_relaxed) == 0) break;
+        const bool drainingBudget =
+            force ||
+            (budgetDrain && ds->quarantineBytes.load(std::memory_order_relaxed) > targetBytes);
+        if (!drainingBudget && ds->dirtyPoolCount.load(std::memory_order_relaxed) == 0) break;
 
         VkDeviceMemory h = ds->quarantine[i];
         auto it = ds->mem.find(keyOf(h));
@@ -184,7 +231,7 @@ void collectEvictLocked(DeviceState* ds, std::vector<PendingFree>& freeOut, bool
         // Quarantine stamps only grow, so the first entry still in flight
         // means every later one is too.
         if (rec.stamp >= safeBefore) break;
-        if (rec.cacheable && !overBudget) {
+        if (rec.cacheable && !drainingBudget) {
             ++i;
             continue;
         }
@@ -197,12 +244,14 @@ void collectEvictLocked(DeviceState* ds, std::vector<PendingFree>& freeOut, bool
         removed = true;
         ++i;
     }
-    if (!removed) return;
-    size_t kept = 0;
-    for (size_t r = 0; r < ds->quarantine.size(); ++r)
-        if (ds->quarantine[r] != VK_NULL_HANDLE) ds->quarantine[kept++] = ds->quarantine[r];
-    ds->quarantine.resize(kept);
-    ds->quarantineStale = 0;
+    if (removed) {
+        size_t kept = 0;
+        for (size_t r = 0; r < ds->quarantine.size(); ++r)
+            if (ds->quarantine[r] != VK_NULL_HANDLE) ds->quarantine[kept++] = ds->quarantine[r];
+        ds->quarantine.resize(kept);
+        ds->quarantineStale = 0;
+    }
+    finish();
 }
 
 bool needsEvictLocked(const DeviceState* ds) {
@@ -323,6 +372,7 @@ VkResult dAllocateMemory(DeviceState* ds, const VkMemoryAllocateInfo* info,
                         it->second.inPool = false;
                         ds->quarantineBytes.fetch_sub(it->second.size, std::memory_order_relaxed);
                         ds->stats.memoryReused++;
+                        ds->stats.reusedBytes.fetch_add(it->second.size, std::memory_order_relaxed);
                         ds->quarantineStale++;
                         compactQuarantineLocked(ds);
                         reused = h;
@@ -343,6 +393,7 @@ VkResult dAllocateMemory(DeviceState* ds, const VkMemoryAllocateInfo* info,
 
     VkResult r = ds->drv.AllocateMemory(ds->device, info, alloc, out);
     if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) {
+        ds->stats.oomRetries.fetch_add(1, std::memory_order_relaxed);
         freeOut.clear();
         resReady.clear();
         {
@@ -370,6 +421,7 @@ VkResult dAllocateMemory(DeviceState* ds, const VkMemoryAllocateInfo* info,
     rec.customAlloc = (alloc != nullptr);
     rec.cacheable = parsed.cacheable && !parsed.dedicated && !rec.customAlloc;
     rec.hasAlloc = copyAlloc(alloc, &rec.alloc);
+    if (!rec.cacheable) ds->stats.allocNonCacheable.fetch_add(1, std::memory_order_relaxed);
     if (rec.customAlloc) ds->customAllocCount.fetch_add(1, std::memory_order_relaxed);
     ds->mem[keyOf(*out)] = rec;
     return r;
@@ -423,6 +475,7 @@ void dFreeMemory(DeviceState* ds, VkDeviceMemory memory, const VkAllocationCallb
         ds->drv.FreeMemory(ds->device, memory, alloc);
         return;
     }
+    ds->stats.local().frees.fetch_add(1, std::memory_order_relaxed);
 
     // Fast path for non-sparse, unreferenced frees: bypass ds->mtx and clock.poll().
     // For sparse/mapped memories left host-mapped, unmap before quarantining.
