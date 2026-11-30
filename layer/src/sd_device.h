@@ -4,6 +4,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -20,11 +21,23 @@
 
 namespace sdelay {
 
+// Default VkMemoryPriorityAllocateInfoEXT::priority when omitted is 0.5f.
+inline constexpr uint32_t kDefaultPriorityBits = 0x3F000000u;
+
+inline uint32_t priorityToBits(float priority) {
+    const float canonical = (priority == 0.0f) ? 0.0f : priority;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &canonical, sizeof(bits));
+    return bits;
+}
+
 struct MemoryRec {
     VkDeviceMemory handle = VK_NULL_HANDLE;
     VkDeviceSize size = 0;
     uint32_t typeIndex = 0;
     uint32_t allocFlags = 0;
+    uint32_t priorityBits = kDefaultPriorityBits;
+    uint32_t bdaAlignment = 0;
     bool sparse = false;      // has been referenced by a sparse bind
     bool quarantined = false; // freed by app, still owned by the layer
     bool cacheable = false;   // may be handed back out from the reuse pool
@@ -40,9 +53,12 @@ struct MemoryRec {
 struct PoolKey {
     uint32_t typeIndex = 0;
     uint32_t flags = 0;
+    uint32_t priorityBits = kDefaultPriorityBits;
+    uint32_t bdaAlignment = 0;
     VkDeviceSize size = 0;
     bool operator==(const PoolKey& o) const {
-        return typeIndex == o.typeIndex && flags == o.flags && size == o.size;
+        return typeIndex == o.typeIndex && flags == o.flags && priorityBits == o.priorityBits &&
+               bdaAlignment == o.bdaAlignment && size == o.size;
     }
 };
 
@@ -51,6 +67,8 @@ struct PoolKeyHash {
         uint64_t h = uint64_t(k.size) * 0x9E3779B97F4A7C15ull;
         h ^= uint64_t(k.typeIndex) * 0xC2B2AE3D27D4EB4Full;
         h ^= uint64_t(k.flags) * 0x165667B19E3779F9ull;
+        h ^= uint64_t(k.priorityBits) * 0x85EBCA77C2B2AE63ull;
+        h ^= uint64_t(k.bdaAlignment) * 0x27D4EB2F165667C5ull;
         return size_t(mix64(h));
     }
 };
@@ -58,17 +76,23 @@ struct PoolKeyHash {
 struct ImageDesc {
     VkImageCreateInfo ci{};
     VkExtent3D gran{0, 0, 0};
+    VkDeviceSize tileByteSize = kImageTileEstimate;
     uint32_t aspectMask = 0;
     uint64_t hash = 0;
     bool cacheable = false;
     bool trackable = false;
+    bool hasCompressionControl = false;
+    uint32_t compressionFlags = 0;
     std::vector<uint32_t> queueFamilies;
+    std::vector<VkFormat> viewFormats;
+    std::vector<uint32_t> compressionFixedRateFlags;
 };
 
 struct BufferDesc {
     VkBufferCreateInfo ci{};
     VkDeviceSize alignment = kBufferPageSize;
     VkDeviceSize memSize = 0;
+    uint32_t bdaAlignment = 0;
     uint64_t hash = 0;
     bool cacheable = false;
     std::vector<uint32_t> queueFamilies;
@@ -151,6 +175,7 @@ struct Stats {
     std::atomic<uint64_t> evictMaxBatch{0};
     std::atomic<uint64_t> evictSoftDeferred{0};
     std::atomic<uint64_t> oomRetries{0};
+    std::atomic<uint64_t> bindsCoalesced{0};
     std::atomic<uint64_t> unbindsRetained{0};
     std::atomic<uint64_t> releases{0};
     std::atomic<uint64_t> releaseOps{0};
@@ -271,6 +296,9 @@ void dUnmapMemory(DeviceState* ds, VkDeviceMemory memory);
 VkResult dMapMemory2(DeviceState* ds, const VkMemoryMapInfoKHR* info, void** ppData,
                      bool preferKHR);
 VkResult dUnmapMemory2(DeviceState* ds, const VkMemoryUnmapInfoKHR* info, bool preferKHR);
+#endif
+#ifdef VK_EXT_pageable_device_local_memory
+void dSetDeviceMemoryPriorityEXT(DeviceState* ds, VkDeviceMemory memory, float priority);
 #endif
 VkResult dCreateImage(DeviceState* ds, const VkImageCreateInfo* ci,
                       const VkAllocationCallbacks* alloc, VkImage* out);

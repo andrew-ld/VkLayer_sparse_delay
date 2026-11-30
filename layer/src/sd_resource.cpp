@@ -36,25 +36,43 @@ void copyQueueFamilies(VkSharingMode mode, uint32_t count, const uint32_t* indic
     }
 }
 
-bool sameQueueFamilies(VkSharingMode mode, uint32_t count, const uint32_t* indices,
-                       const std::vector<uint32_t>& stored) {
-    if (mode != VK_SHARING_MODE_CONCURRENT) return true;
-    if (count != stored.size()) return false;
-    return count == 0 || (indices && memcmp(stored.data(), indices, count * sizeof(uint32_t)) == 0);
-}
-
 ImageDesc makeImageDesc(const VkImageCreateInfo* ci) {
     ImageDesc d;
     d.ci = *ci;
     d.ci.pNext = nullptr;
     d.ci.pQueueFamilyIndices = nullptr;
+    bool pNextCacheable = true;
+    for (const VkBaseInStructure* p = static_cast<const VkBaseInStructure*>(ci->pNext); p;
+         p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+            const auto* fl = reinterpret_cast<const VkImageFormatListCreateInfo*>(p);
+            if (fl->viewFormatCount && fl->pViewFormats) {
+                d.viewFormats.assign(fl->pViewFormats, fl->pViewFormats + fl->viewFormatCount);
+                std::sort(d.viewFormats.begin(), d.viewFormats.end());
+                d.viewFormats.erase(std::unique(d.viewFormats.begin(), d.viewFormats.end()),
+                                    d.viewFormats.end());
+            }
+#ifdef VK_EXT_image_compression_control
+        } else if (p->sType == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT) {
+            const auto* cc = reinterpret_cast<const VkImageCompressionControlEXT*>(p);
+            d.hasCompressionControl = true;
+            d.compressionFlags = cc->flags;
+            if (cc->compressionControlPlaneCount && cc->pFixedRateFlags) {
+                d.compressionFixedRateFlags.assign(
+                    cc->pFixedRateFlags, cc->pFixedRateFlags + cc->compressionControlPlaneCount);
+            }
+#endif
+        } else {
+            pNextCacheable = false;
+        }
+    }
     // A resurrected image keeps its last layout, so only UNDEFINED is safe.
-    d.cacheable = (ci->pNext == nullptr) && (ci->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) &&
+    d.cacheable = pNextCacheable && (ci->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) &&
                   !identityIsObservable(ci);
     copyQueueFamilies(ci->sharingMode, ci->queueFamilyIndexCount, ci->pQueueFamilyIndices,
                       &d.ci.queueFamilyIndexCount, d.queueFamilies);
     // Hash explicit fields rather than struct bytes to skip padding garbage.
-    const uint32_t key[13] = {uint32_t(ci->flags),
+    const uint32_t key[15] = {uint32_t(ci->flags),
                               uint32_t(ci->imageType),
                               uint32_t(ci->format),
                               ci->extent.width,
@@ -66,25 +84,39 @@ ImageDesc makeImageDesc(const VkImageCreateInfo* ci) {
                               uint32_t(ci->tiling),
                               uint32_t(ci->usage),
                               uint32_t(ci->sharingMode),
-                              uint32_t(ci->initialLayout)};
+                              uint32_t(ci->initialLayout),
+                              uint32_t(d.hasCompressionControl ? 1u : 0u),
+                              d.compressionFlags};
     uint64_t h = hashBytes(1469598103934665603ull, key, sizeof(key));
     if (!d.queueFamilies.empty())
         h = hashBytes(h, d.queueFamilies.data(), d.queueFamilies.size() * sizeof(uint32_t));
+    if (!d.viewFormats.empty())
+        h = hashBytes(h, d.viewFormats.data(), d.viewFormats.size() * sizeof(VkFormat));
+    if (!d.compressionFixedRateFlags.empty()) {
+        h = hashBytes(h, d.compressionFixedRateFlags.data(),
+                      d.compressionFixedRateFlags.size() * sizeof(uint32_t));
+    }
     d.hash = h;
     return d;
 }
 
-bool sameImage(const ImageDesc& a, const VkImageCreateInfo* ci) {
+bool sameImage(const ImageDesc& a, const ImageDesc& b) {
     const VkImageCreateInfo& x = a.ci;
-    if (x.flags != ci->flags || x.imageType != ci->imageType || x.format != ci->format)
+    const VkImageCreateInfo& y = b.ci;
+    if (x.flags != y.flags || x.imageType != y.imageType || x.format != y.format) return false;
+    if (memcmp(&x.extent, &y.extent, sizeof(VkExtent3D)) != 0) return false;
+    if (x.mipLevels != y.mipLevels || x.arrayLayers != y.arrayLayers || x.samples != y.samples ||
+        x.tiling != y.tiling || x.usage != y.usage || x.sharingMode != y.sharingMode ||
+        x.initialLayout != y.initialLayout) {
         return false;
-    if (memcmp(&x.extent, &ci->extent, sizeof(VkExtent3D)) != 0) return false;
-    if (x.mipLevels != ci->mipLevels || x.arrayLayers != ci->arrayLayers ||
-        x.samples != ci->samples || x.tiling != ci->tiling || x.usage != ci->usage ||
-        x.sharingMode != ci->sharingMode || x.initialLayout != ci->initialLayout)
+    }
+    if (a.hasCompressionControl != b.hasCompressionControl ||
+        a.compressionFlags != b.compressionFlags ||
+        a.compressionFixedRateFlags != b.compressionFixedRateFlags) {
         return false;
-    return sameQueueFamilies(ci->sharingMode, ci->queueFamilyIndexCount, ci->pQueueFamilyIndices,
-                             a.queueFamilies);
+    }
+    if (a.viewFormats != b.viewFormats) return false;
+    return a.queueFamilies == b.queueFamilies;
 }
 
 BufferDesc makeBufferDesc(const VkBufferCreateInfo* ci) {
@@ -92,11 +124,26 @@ BufferDesc makeBufferDesc(const VkBufferCreateInfo* ci) {
     d.ci = *ci;
     d.ci.pNext = nullptr;
     d.ci.pQueueFamilyIndices = nullptr;
-    d.cacheable = (ci->pNext == nullptr) && !identityIsObservable(ci);
+    bool pNextCacheable = true;
+    for (const VkBaseInStructure* p = static_cast<const VkBaseInStructure*>(ci->pNext); p;
+         p = p->pNext) {
+#ifdef VK_VALVE_buffer_device_address_allocation_alignment
+        if (p->sType == VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE) {
+            d.bdaAlignment =
+                reinterpret_cast<const VkBufferDeviceAddressAlignmentAllocateInfoVALVE*>(p)
+                    ->alignment;
+        } else
+#endif
+        {
+            pNextCacheable = false;
+        }
+    }
+    d.cacheable = pNextCacheable && !identityIsObservable(ci);
     copyQueueFamilies(ci->sharingMode, ci->queueFamilyIndexCount, ci->pQueueFamilyIndices,
                       &d.ci.queueFamilyIndexCount, d.queueFamilies);
-    const uint32_t key[5] = {uint32_t(ci->flags), uint32_t(ci->size), uint32_t(ci->size >> 32),
-                             uint32_t(ci->usage), uint32_t(ci->sharingMode)};
+    const uint32_t key[6] = {uint32_t(ci->flags),       uint32_t(ci->size),
+                             uint32_t(ci->size >> 32),  uint32_t(ci->usage),
+                             uint32_t(ci->sharingMode), d.bdaAlignment};
     uint64_t h = hashBytes(1469598103934665603ull, key, sizeof(key));
     if (!d.queueFamilies.empty())
         h = hashBytes(h, d.queueFamilies.data(), d.queueFamilies.size() * sizeof(uint32_t));
@@ -104,13 +151,14 @@ BufferDesc makeBufferDesc(const VkBufferCreateInfo* ci) {
     return d;
 }
 
-bool sameBuffer(const BufferDesc& a, const VkBufferCreateInfo* ci) {
+bool sameBuffer(const BufferDesc& a, const BufferDesc& b) {
     const VkBufferCreateInfo& x = a.ci;
-    if (x.flags != ci->flags || x.size != ci->size || x.usage != ci->usage ||
-        x.sharingMode != ci->sharingMode)
+    const VkBufferCreateInfo& y = b.ci;
+    if (x.flags != y.flags || x.size != y.size || x.usage != y.usage ||
+        x.sharingMode != y.sharingMode || a.bdaAlignment != b.bdaAlignment) {
         return false;
-    return sameQueueFamilies(ci->sharingMode, ci->queueFamilyIndexCount, ci->pQueueFamilyIndices,
-                             a.queueFamilies);
+    }
+    return a.queueFamilies == b.queueFamilies;
 }
 
 void destroyEvicted(DeviceState* ds, const std::vector<CachedRes>& evicted) {
@@ -260,7 +308,7 @@ Tracker* imageTracker(DeviceState* ds, VkImage image) {
     t->deferUnbind = ds->cfg.deferUnbind;
     t->setSink(ds);
     t->initImage(image, d.ci.extent, d.ci.mipLevels, d.ci.arrayLayers, d.gran, d.aspectMask,
-                 d.trackable);
+                 d.trackable, d.tileByteSize);
     Tracker* raw = t.get();
     {
         std::unique_lock<std::shared_mutex> tlk(ds->trackerMtx);
@@ -325,7 +373,7 @@ VkResult dCreateImage(DeviceState* ds, const VkImageCreateInfo* ci,
         for (auto it = range.first; it != range.second; ++it) {
             CachedRes& c = ds->cache[it->second];
             if (!c.isImage || c.image == VK_NULL_HANDLE) continue;
-            if (!sameImage(c.imageDesc, ci)) continue;
+            if (!sameImage(c.imageDesc, desc)) continue;
             VkImage hit = c.image;
             const size_t slot = it->second;
             ds->images[keyOf(hit)] = std::move(c.imageDesc);
@@ -344,6 +392,11 @@ VkResult dCreateImage(DeviceState* ds, const VkImageCreateInfo* ci,
 
     // Only single-aspect resident images are tile-tracked; others stay identity-only.
     if (ci->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {
+        if (ds->drv.GetImageMemoryRequirements) {
+            VkMemoryRequirements memReq{};
+            ds->drv.GetImageMemoryRequirements(ds->device, *out, &memReq);
+            if (memReq.alignment != 0) desc.tileByteSize = memReq.alignment;
+        }
         uint32_t count = 0;
         ds->drv.GetImageSparseMemoryRequirements(ds->device, *out, &count, nullptr);
         if (count) {
@@ -439,7 +492,7 @@ VkResult dCreateBuffer(DeviceState* ds, const VkBufferCreateInfo* ci,
         for (auto it = range.first; it != range.second; ++it) {
             CachedRes& c = ds->cache[it->second];
             if (c.isImage || c.buffer == VK_NULL_HANDLE) continue;
-            if (!sameBuffer(c.bufferDesc, ci)) continue;
+            if (!sameBuffer(c.bufferDesc, desc)) continue;
             VkBuffer hit = c.buffer;
             const size_t slot = it->second;
             ds->buffers[keyOf(hit)] = std::move(c.bufferDesc);

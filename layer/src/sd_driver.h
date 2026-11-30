@@ -18,11 +18,15 @@ struct DriverFns {
     PFN_vkMapMemory2KHR MapMemory2KHR = nullptr;
     PFN_vkUnmapMemory2KHR UnmapMemory2KHR = nullptr;
 #endif
+#ifdef VK_EXT_pageable_device_local_memory
+    PFN_vkSetDeviceMemoryPriorityEXT SetDeviceMemoryPriorityEXT = nullptr;
+#endif
     PFN_vkCreateImage CreateImage = nullptr;
     PFN_vkDestroyImage DestroyImage = nullptr;
     PFN_vkCreateBuffer CreateBuffer = nullptr;
     PFN_vkDestroyBuffer DestroyBuffer = nullptr;
     PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements = nullptr;
+    PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements = nullptr;
     PFN_vkGetImageSparseMemoryRequirements GetImageSparseMemoryRequirements = nullptr;
     PFN_vkQueueBindSparse QueueBindSparse = nullptr;
     PFN_vkQueueSubmit QueueSubmit = nullptr;

@@ -36,6 +36,8 @@ struct Scratch {
     std::vector<VkSparseMemoryBind> bufferBinds;
     std::vector<VkSparseImageMemoryBindInfo> imageInfos;
     std::vector<VkSparseImageMemoryBind> imageBinds;
+    std::vector<VkSparseImageOpaqueMemoryBindInfo> opaqueInfos;
+    std::vector<VkSparseMemoryBind> opaqueBinds;
     std::vector<Tracker*> bufTrackers;
     std::vector<Tracker*> imgTrackers;
     std::vector<Tracker*> opaqueTrackers;
@@ -51,6 +53,8 @@ struct Scratch {
         bufferBinds.clear();
         imageInfos.clear();
         imageBinds.clear();
+        opaqueInfos.clear();
+        opaqueBinds.clear();
         bufTrackers.clear();
         imgTrackers.clear();
         opaqueTrackers.clear();
@@ -67,7 +71,25 @@ Scratch& tls() {
     return s;
 }
 
+struct PendingBufUnbind {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkDeviceSize size = 0;
+};
+
+struct PendingImgUnbind {
+    VkImage image = VK_NULL_HANDLE;
+    VkExtent3D gran{1, 1, 1};
+    uint32_t aspect = 0;
+    uint32_t mip = 0;
+    uint32_t layer = 0;
+    VkOffset3D off{};
+    VkExtent3D ext{};
+};
+
 struct ReleaseScratch {
+    std::vector<PendingBufUnbind> rawBufUnbinds;
+    std::vector<PendingImgUnbind> rawImgUnbinds;
     std::vector<VkSparseMemoryBind> bufferBinds;
     std::vector<VkSparseImageMemoryBind> imageBinds;
     std::vector<BufGroup> bufferGroups;
@@ -84,6 +106,8 @@ struct ReleaseScratch {
     SmallIdSet seenTrackers;
 
     void clear() {
+        rawBufUnbinds.clear();
+        rawImgUnbinds.clear();
         bufferBinds.clear();
         imageBinds.clear();
         bufferGroups.clear();
@@ -140,61 +164,253 @@ void recyclePendingReleaseLocked(DeviceState* ds, PendingRelease& pr) {
     ds->freePendingReleases.push_back(std::move(pr));
 }
 
-void appendUnbindRun(Tracker* t, uint32_t firstPage, uint32_t pageCount,
-                     std::vector<VkSparseMemoryBind>& binds, std::vector<BufGroup>& groups,
-                     uint32_t& ops) {
-    const VkDeviceSize offset = VkDeviceSize(firstPage) * t->pageSize;
-    const VkDeviceSize size = VkDeviceSize(pageCount) * t->pageSize;
-    // Coalesce with the previous run when adjacent RetainedRanges continue the same buffer.
-    bool merged = false;
-    if (!groups.empty() && groups.back().buffer == t->buffer) {
-        VkSparseMemoryBind& prev = binds.back();
-        if (prev.resourceOffset + prev.size == offset) {
-            prev.size += size;
-            merged = true;
-        }
-    }
-    if (!merged) {
-        VkSparseMemoryBind b{};
-        b.resourceOffset = offset;
-        b.size = size;
-        b.memory = VK_NULL_HANDLE;
-        if (groups.empty() || groups.back().buffer != t->buffer)
-            groups.push_back(BufGroup{t->buffer, uint32_t(binds.size()), 0});
-        binds.push_back(b);
-        groups.back().count++;
-        ops++;
-    }
-    for (uint32_t p = firstPage; p < firstPage + pageCount; ++p)
-        t->markReleased(p);
+inline uint64_t divCeilU64(uint32_t a, uint32_t b) {
+    return (uint64_t(a) + b - 1) / b;
 }
 
-void appendImageUnbindRun(VkImage image, uint32_t aspect, uint32_t mip, uint32_t layer,
-                          VkOffset3D off, VkExtent3D ext, ReleaseScratch& out, uint32_t& ops) {
-    // Coalesce with the previous run when adjacent RetainedRanges continue the same tile row.
-    if (!out.imageGroups.empty() && out.imageGroups.back().image == image) {
-        VkSparseImageMemoryBind& prev = out.imageBinds.back();
-        if (prev.subresource.aspectMask == aspect && prev.subresource.mipLevel == mip &&
-            prev.subresource.arrayLayer == layer && prev.offset.y == off.y &&
-            prev.offset.z == off.z && prev.extent.height == ext.height &&
-            prev.extent.depth == ext.depth &&
-            int64_t(prev.offset.x) + int64_t(prev.extent.width) == int64_t(off.x)) {
-            prev.extent.width += ext.width;
-            return;
-        }
+inline uint64_t imageBindTileBytes(const VkSparseImageMemoryBind& b, VkExtent3D gran,
+                                   VkDeviceSize tileBytes) {
+    return divCeilU64(b.extent.width, gran.width) * divCeilU64(b.extent.height, gran.height) *
+           divCeilU64(b.extent.depth, gran.depth) * tileBytes;
+}
+
+inline bool canCoalesceImageTracker(const Tracker* t) {
+    return t && t->trackingEnabled && t->gran.width > 0 && t->gran.height > 0 && t->gran.depth > 0;
+}
+
+bool tryMergeMemoryBind(VkSparseMemoryBind& prev, const VkSparseMemoryBind& cur,
+                        bool allowMetadata) {
+    if (prev.memory != cur.memory || prev.flags != cur.flags) return false;
+    if (!allowMetadata && (prev.flags & VK_SPARSE_MEMORY_BIND_METADATA_BIT) != 0) return false;
+    if (prev.size == 0 || cur.size == 0) return false;
+    if (prev.resourceOffset + prev.size != cur.resourceOffset) return false;
+    if (prev.memory != VK_NULL_HANDLE && prev.memoryOffset + prev.size != cur.memoryOffset)
+        return false;
+    prev.size += cur.size;
+    return true;
+}
+
+bool sameImageBindHeader(const VkSparseImageMemoryBind& prev, const VkSparseImageMemoryBind& cur) {
+    return prev.memory == cur.memory && prev.flags == cur.flags &&
+           prev.subresource.aspectMask == cur.subresource.aspectMask &&
+           prev.subresource.mipLevel == cur.subresource.mipLevel &&
+           prev.subresource.arrayLayer == cur.subresource.arrayLayer && prev.offset.x >= 0 &&
+           prev.offset.y >= 0 && prev.offset.z >= 0 && cur.offset.x >= 0 && cur.offset.y >= 0 &&
+           cur.offset.z >= 0 && prev.extent.width > 0 && prev.extent.height > 0 &&
+           prev.extent.depth > 0 && cur.extent.width > 0 && cur.extent.height > 0 &&
+           cur.extent.depth > 0;
+}
+
+bool contiguousImageMem(const VkSparseImageMemoryBind& prev, const VkSparseImageMemoryBind& cur,
+                        VkExtent3D gran, VkDeviceSize tileBytes) {
+    return prev.memory == VK_NULL_HANDLE ||
+           prev.memoryOffset + imageBindTileBytes(prev, gran, tileBytes) == cur.memoryOffset;
+}
+
+bool tryMergeImageX(VkSparseImageMemoryBind& prev, const VkSparseImageMemoryBind& cur,
+                    VkExtent3D gran, VkDeviceSize tileBytes) {
+    if (!sameImageBindHeader(prev, cur)) return false;
+    if (prev.offset.y != cur.offset.y || prev.offset.z != cur.offset.z ||
+        prev.extent.height != cur.extent.height || prev.extent.depth != cur.extent.depth) {
+        return false;
     }
-    VkSparseImageMemoryBind b{};
-    b.subresource.aspectMask = aspect;
-    b.subresource.mipLevel = mip;
-    b.subresource.arrayLayer = layer;
-    b.offset = off;
-    b.extent = ext;
-    b.memory = VK_NULL_HANDLE;
-    if (out.imageGroups.empty() || out.imageGroups.back().image != image)
-        out.imageGroups.push_back(ImgGroup{image, uint32_t(out.imageBinds.size()), 0});
-    out.imageBinds.push_back(b);
-    out.imageGroups.back().count++;
-    ops++;
+    if ((uint32_t(prev.offset.x) % gran.width) != 0 || (prev.extent.width % gran.width) != 0)
+        return false;
+    if (int64_t(prev.offset.x) + int64_t(prev.extent.width) != int64_t(cur.offset.x)) return false;
+    if (prev.memory != VK_NULL_HANDLE &&
+        (prev.extent.height > gran.height || prev.extent.depth > gran.depth)) {
+        return false; // row-major memoryOffset along X requires a 1-tile-tall/deep strip
+    }
+    if (!contiguousImageMem(prev, cur, gran, tileBytes)) return false;
+    prev.extent.width += cur.extent.width;
+    return true;
+}
+
+bool tryMergeImageY(VkSparseImageMemoryBind& prev, const VkSparseImageMemoryBind& cur,
+                    VkExtent3D gran, VkDeviceSize tileBytes) {
+    if (!sameImageBindHeader(prev, cur)) return false;
+    if (prev.offset.x != cur.offset.x || prev.offset.z != cur.offset.z ||
+        prev.extent.width != cur.extent.width || prev.extent.depth != cur.extent.depth) {
+        return false;
+    }
+    if ((uint32_t(prev.offset.y) % gran.height) != 0 || (prev.extent.height % gran.height) != 0)
+        return false;
+    if (int64_t(prev.offset.y) + int64_t(prev.extent.height) != int64_t(cur.offset.y)) return false;
+    if (prev.memory != VK_NULL_HANDLE && prev.extent.depth > gran.depth)
+        return false; // row-major memoryOffset along Y requires a 1-tile-deep slice
+    if (!contiguousImageMem(prev, cur, gran, tileBytes)) return false;
+    prev.extent.height += cur.extent.height;
+    return true;
+}
+
+bool tryMergeImageZ(VkSparseImageMemoryBind& prev, const VkSparseImageMemoryBind& cur,
+                    VkExtent3D gran, VkDeviceSize tileBytes) {
+    if (!sameImageBindHeader(prev, cur)) return false;
+    if (prev.offset.x != cur.offset.x || prev.offset.y != cur.offset.y ||
+        prev.extent.width != cur.extent.width || prev.extent.height != cur.extent.height) {
+        return false;
+    }
+    if ((uint32_t(prev.offset.z) % gran.depth) != 0 || (prev.extent.depth % gran.depth) != 0)
+        return false;
+    if (int64_t(prev.offset.z) + int64_t(prev.extent.depth) != int64_t(cur.offset.z)) return false;
+    if (!contiguousImageMem(prev, cur, gran, tileBytes)) return false;
+    prev.extent.depth += cur.extent.depth;
+    return true;
+}
+
+// Collapses consecutive Y-adjacent rows into 2D rects and Z-adjacent rects into
+// 3D boxes in place without reordering binds.
+uint64_t coalesceImageSliceYZ(std::vector<VkSparseImageMemoryBind>& binds, size_t start,
+                              VkExtent3D gran, VkDeviceSize tileBytes) {
+    const size_t before = binds.size();
+    if (before - start < 2) return 0;
+
+    auto pass = [&](auto mergeFn) {
+        size_t out = start;
+        for (size_t i = start; i < binds.size(); ++i) {
+            if (out > start && mergeFn(binds[out - 1], binds[i], gran, tileBytes)) continue;
+            if (out != i) binds[out] = binds[i];
+            ++out;
+        }
+        binds.resize(out);
+    };
+    pass(tryMergeImageY);
+    if (binds.size() - start >= 2) pass(tryMergeImageZ);
+    return uint64_t(before - binds.size());
+}
+
+void coalesceReleaseBuffers(ReleaseScratch& out) {
+    if (out.rawBufUnbinds.empty()) return;
+    std::sort(out.rawBufUnbinds.begin(), out.rawBufUnbinds.end(),
+              [](const PendingBufUnbind& a, const PendingBufUnbind& b) {
+                  const uint64_t ka = keyOf(a.buffer), kb = keyOf(b.buffer);
+                  if (ka != kb) return ka < kb;
+                  if (a.offset != b.offset) return a.offset < b.offset;
+                  return a.size < b.size;
+              });
+    out.bufferBinds.reserve(out.rawBufUnbinds.size());
+    for (const PendingBufUnbind& u : out.rawBufUnbinds) {
+        if (!out.bufferGroups.empty() && out.bufferGroups.back().buffer == u.buffer) {
+            VkSparseMemoryBind& prev = out.bufferBinds.back();
+            if (u.offset <= prev.resourceOffset + prev.size) {
+                const VkDeviceSize end =
+                    std::max(prev.resourceOffset + prev.size, u.offset + u.size);
+                prev.size = end - prev.resourceOffset;
+                continue;
+            }
+        } else {
+            out.bufferGroups.push_back(BufGroup{u.buffer, uint32_t(out.bufferBinds.size()), 0});
+        }
+        VkSparseMemoryBind b{};
+        b.resourceOffset = u.offset;
+        b.size = u.size;
+        b.memory = VK_NULL_HANDLE;
+        out.bufferBinds.push_back(b);
+        out.bufferGroups.back().count++;
+    }
+}
+
+void coalesceReleaseImages(ReleaseScratch& out) {
+    auto& raw = out.rawImgUnbinds;
+    if (raw.empty()) return;
+
+    auto cmpSubres = [](const PendingImgUnbind& a, const PendingImgUnbind& b) -> int {
+        const uint64_t ka = keyOf(a.image), kb = keyOf(b.image);
+        if (ka != kb) return ka < kb ? -1 : 1;
+        if (a.aspect != b.aspect) return a.aspect < b.aspect ? -1 : 1;
+        if (a.mip != b.mip) return a.mip < b.mip ? -1 : 1;
+        if (a.layer != b.layer) return a.layer < b.layer ? -1 : 1;
+        return 0;
+    };
+    auto sameSubres = [](const PendingImgUnbind& a, const PendingImgUnbind& b) {
+        return a.image == b.image && a.aspect == b.aspect && a.mip == b.mip && a.layer == b.layer;
+    };
+    auto compactMerge = [&](auto tryMerge) {
+        size_t n = 0;
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (n > 0 && sameSubres(raw[n - 1], raw[i]) && tryMerge(raw[n - 1], raw[i])) continue;
+            if (n != i) raw[n] = raw[i];
+            ++n;
+        }
+        raw.resize(n);
+    };
+
+    // Pass 1: merge horizontally along X.
+    std::sort(raw.begin(), raw.end(), [&](const PendingImgUnbind& a, const PendingImgUnbind& b) {
+        if (const int c = cmpSubres(a, b); c != 0) return c < 0;
+        if (a.off.z != b.off.z) return a.off.z < b.off.z;
+        if (a.off.y != b.off.y) return a.off.y < b.off.y;
+        return a.off.x < b.off.x;
+    });
+    compactMerge([](PendingImgUnbind& p, const PendingImgUnbind& c) {
+        if (p.off.z != c.off.z || p.off.y != c.off.y || p.ext.height != c.ext.height ||
+            p.ext.depth != c.ext.depth || (p.ext.width % p.gran.width) != 0 ||
+            int64_t(p.off.x) + int64_t(p.ext.width) != int64_t(c.off.x)) {
+            return false;
+        }
+        p.ext.width += c.ext.width;
+        return true;
+    });
+
+    // Pass 2: merge vertically along Y so full-width bands collapse into 2D unmaps.
+    if (raw.size() >= 2) {
+        std::sort(raw.begin(), raw.end(),
+                  [&](const PendingImgUnbind& a, const PendingImgUnbind& b) {
+                      if (const int c = cmpSubres(a, b); c != 0) return c < 0;
+                      if (a.off.z != b.off.z) return a.off.z < b.off.z;
+                      if (a.off.x != b.off.x) return a.off.x < b.off.x;
+                      if (a.ext.width != b.ext.width) return a.ext.width < b.ext.width;
+                      return a.off.y < b.off.y;
+                  });
+        compactMerge([](PendingImgUnbind& p, const PendingImgUnbind& c) {
+            if (p.off.z != c.off.z || p.off.x != c.off.x || p.ext.width != c.ext.width ||
+                p.ext.depth != c.ext.depth || (p.ext.height % p.gran.height) != 0 ||
+                int64_t(p.off.y) + int64_t(p.ext.height) != int64_t(c.off.y)) {
+                return false;
+            }
+            p.ext.height += c.ext.height;
+            return true;
+        });
+    }
+
+    // Pass 3: merge 3D slices along Z when any slice has z > 0.
+    const bool has3d =
+        std::any_of(raw.begin(), raw.end(), [](const PendingImgUnbind& u) { return u.off.z != 0; });
+    if (has3d && raw.size() >= 2) {
+        std::sort(raw.begin(), raw.end(),
+                  [&](const PendingImgUnbind& a, const PendingImgUnbind& b) {
+                      if (const int c = cmpSubres(a, b); c != 0) return c < 0;
+                      if (a.off.x != b.off.x) return a.off.x < b.off.x;
+                      if (a.ext.width != b.ext.width) return a.ext.width < b.ext.width;
+                      if (a.off.y != b.off.y) return a.off.y < b.off.y;
+                      if (a.ext.height != b.ext.height) return a.ext.height < b.ext.height;
+                      return a.off.z < b.off.z;
+                  });
+        compactMerge([](PendingImgUnbind& p, const PendingImgUnbind& c) {
+            if (p.off.x != c.off.x || p.ext.width != c.ext.width || p.off.y != c.off.y ||
+                p.ext.height != c.ext.height || (p.ext.depth % p.gran.depth) != 0 ||
+                int64_t(p.off.z) + int64_t(p.ext.depth) != int64_t(c.off.z)) {
+                return false;
+            }
+            p.ext.depth += c.ext.depth;
+            return true;
+        });
+    }
+
+    out.imageBinds.reserve(raw.size());
+    for (const PendingImgUnbind& u : raw) {
+        VkSparseImageMemoryBind b{};
+        b.subresource.aspectMask = u.aspect;
+        b.subresource.mipLevel = u.mip;
+        b.subresource.arrayLayer = u.layer;
+        b.offset = u.off;
+        b.extent = u.ext;
+        b.memory = VK_NULL_HANDLE;
+        if (out.imageGroups.empty() || out.imageGroups.back().image != u.image)
+            out.imageGroups.push_back(ImgGroup{u.image, uint32_t(out.imageBinds.size()), 0});
+        out.imageBinds.push_back(b);
+        out.imageGroups.back().count++;
+    }
 }
 
 // Caller holds ds->mtx.
@@ -265,8 +481,7 @@ struct ReleaseTotals {
 
 ReleaseTotals releaseRetainedLocked(DeviceState* ds, int clockSlot, VkDeviceSize targetBytes,
                                     uint64_t safeBefore, ReleaseScratch& out) {
-    constexpr uint32_t kMaxOpsPerRelease = 8192;
-    uint32_t ops = 0;
+    constexpr uint64_t kMaxTilesPerRelease = 65536;
     bool tombstoned = false;
     ReleaseTotals totals;
 
@@ -293,7 +508,7 @@ ReleaseTotals releaseRetainedLocked(DeviceState* ds, int clockSlot, VkDeviceSize
     auto scanPass = [&](bool sameQueueOnly) {
         size_t i = 0;
         while (i < ds->retained.size() && ds->retainedBytes > targetBytes &&
-               ops < kMaxOpsPerRelease) {
+               totals.tiles < kMaxTilesPerRelease) {
             RetainedRange& r = ds->retained[i];
             if (r.pageCount == 0) {
                 ++i;
@@ -323,7 +538,11 @@ ReleaseTotals releaseRetainedLocked(DeviceState* ds, int clockSlot, VkDeviceSize
                 auto flush = [&]() {
                     if (!runLen) return;
                     pinForRelease(r.expected.memory);
-                    appendUnbindRun(t, runStart, runLen, out.bufferBinds, out.bufferGroups, ops);
+                    out.rawBufUnbinds.push_back(
+                        PendingBufUnbind{t->buffer, VkDeviceSize(runStart) * t->pageSize,
+                                         VkDeviceSize(runLen) * t->pageSize});
+                    for (uint32_t rp = runStart; rp < runStart + runLen; ++rp)
+                        t->markReleased(rp);
                     totals.tiles += runLen;
                     runLen = 0;
                 };
@@ -332,7 +551,8 @@ ReleaseTotals releaseRetainedLocked(DeviceState* ds, int clockSlot, VkDeviceSize
                         flush();
                         continue;
                     }
-                    if (ops >= kMaxOpsPerRelease) {
+                    if (totals.tiles + runLen >= kMaxTilesPerRelease) {
+                        flush();
                         complete = false;
                         break;
                     }
@@ -352,14 +572,19 @@ ReleaseTotals releaseRetainedLocked(DeviceState* ds, int clockSlot, VkDeviceSize
                 auto flushImageRun = [&]() {
                     if (!hasRun) return;
                     pinForRelease(r.expected.memory);
-                    appendImageUnbindRun(t->image, aspect, runMip, runLayer, runOff, runExt, out,
-                                         ops);
+                    out.rawImgUnbinds.push_back(PendingImgUnbind{t->image, t->gran, aspect, runMip,
+                                                                 runLayer, runOff, runExt});
                     hasRun = false;
                 };
                 for (uint32_t p = r.firstPage; p < end; ++p) {
                     if (!t->matches(r.expected, p)) {
                         flushImageRun();
                         continue;
+                    }
+                    if (totals.tiles >= kMaxTilesPerRelease) {
+                        flushImageRun();
+                        complete = false;
+                        break;
                     }
                     uint32_t mip = 0, layer = 0, x = 0, y = 0, z = 0;
                     if (!t->decodeTile(p, &mip, &layer, &x, &y, &z)) {
@@ -371,13 +596,10 @@ ReleaseTotals releaseRetainedLocked(DeviceState* ds, int clockSlot, VkDeviceSize
                     t->tileGeometry(mip, x, y, z, &off, &ext);
                     const bool contiguous =
                         hasRun && mip == runMip && layer == runLayer && y == runY && z == runZ &&
-                        x == runNextX && ext.height == runExt.height && ext.depth == runExt.depth;
+                        x == runNextX && ext.height == runExt.height && ext.depth == runExt.depth &&
+                        (runExt.width % t->gran.width) == 0;
                     if (!contiguous) {
                         flushImageRun();
-                        if (ops >= kMaxOpsPerRelease) {
-                            complete = false;
-                            break;
-                        }
                         hasRun = true;
                         runMip = mip;
                         runLayer = layer;
@@ -390,7 +612,7 @@ ReleaseTotals releaseRetainedLocked(DeviceState* ds, int clockSlot, VkDeviceSize
                         runExt.width += ext.width;
                         runNextX = x + 1;
                     }
-                    t->markReleasedTile(p, mip, layer, off, ext);
+                    t->markReleasedTile(p, mip, layer);
                     totals.tiles++;
                 }
                 flushImageRun();
@@ -413,7 +635,7 @@ ReleaseTotals releaseRetainedLocked(DeviceState* ds, int clockSlot, VkDeviceSize
     // Prefer releasing entries originally unbound on this queue so queue order
     // serializes against future binds without cross-queue fence waits.
     scanPass(true);
-    if (ds->retainedBytes > targetBytes && ops < kMaxOpsPerRelease) scanPass(false);
+    if (ds->retainedBytes > targetBytes && totals.tiles < kMaxTilesPerRelease) scanPass(false);
 
     ds->retainedBytesAtomic.store(ds->retainedBytes, std::memory_order_relaxed);
     if (tombstoned) {
@@ -528,18 +750,28 @@ void waitCrossQueueReleasesLocked(DeviceState* ds, int clockSlot, uint32_t bindI
 // The rebuilt batch points into scratch vectors reserved for the full bind count
 // first, so its pointers stay valid.
 
-uint64_t filterBufferBinds(DeviceState* ds, const VkBindSparseInfo& in, VkBindSparseInfo& out,
-                           Scratch& s, size_t trackerBase) {
-    if (in.bufferBindCount == 0) return 0;
-    const uint32_t infoStart = uint32_t(s.bufferInfos.size());
+struct FilterCounts {
     uint64_t dropped = 0;
+    uint64_t coalesced = 0;
+    bool infoMerged = false;
+};
+
+FilterCounts filterBufferBinds(DeviceState* ds, const VkBindSparseInfo& in, VkBindSparseInfo& out,
+                               Scratch& s, size_t trackerBase) {
+    FilterCounts res;
+    if (in.bufferBindCount == 0) return res;
+    const uint32_t infoStart = uint32_t(s.bufferInfos.size());
     const bool checkCustom = ds->customAllocCount.load(std::memory_order_relaxed) != 0;
     for (uint32_t j = 0; j < in.bufferBindCount; ++j) {
         const VkSparseBufferMemoryBindInfo& bi = in.pBufferBinds[j];
         Tracker* t = s.bufTrackers[trackerBase + j];
-        const size_t blockStart = s.bufferBinds.size();
+        const bool sameAsPrev =
+            s.bufferInfos.size() > infoStart && s.bufferInfos.back().buffer == bi.buffer;
+        const size_t blockStart = sameAsPrev
+                                      ? size_t(s.bufferInfos.back().pBinds - s.bufferBinds.data())
+                                      : s.bufferBinds.size();
         const size_t retainStart = s.retains.size();
-        uint32_t kept = 0;
+        uint32_t kept = sameAsPrev ? s.bufferInfos.back().bindCount : 0;
         VkDeviceSize beforeRetained = 0;
         std::unique_lock<SpinLock> resourceLock;
         if (t) {
@@ -552,7 +784,11 @@ uint64_t filterBufferBinds(DeviceState* ds, const VkBindSparseInfo& in, VkBindSp
             const bool noDefer = checkCustom && isCustomAllocMemory(ds, b.memory);
             if (t) s.filtered++;
             if (t && t->filterBuffer(b, s.retains, noDefer)) {
-                dropped++;
+                res.dropped++;
+                continue;
+            }
+            if (kept > 0 && tryMergeMemoryBind(s.bufferBinds.back(), b, true)) {
+                res.coalesced++;
                 continue;
             }
             s.bufferBinds.push_back(b);
@@ -563,33 +799,55 @@ uint64_t filterBufferBinds(DeviceState* ds, const VkBindSparseInfo& in, VkBindSp
             s.retainedDelta += int64_t(t->retainedBytes) - int64_t(beforeRetained);
             resourceLock.unlock();
         }
-        if (kept == 0) continue;
-        VkSparseBufferMemoryBindInfo oi{};
-        oi.buffer = bi.buffer;
-        oi.bindCount = kept;
-        oi.pBinds = s.bufferBinds.data() + blockStart;
-        s.bufferInfos.push_back(oi);
+        if (sameAsPrev) {
+            s.bufferInfos.back().bindCount = kept;
+            res.infoMerged = true;
+        } else if (kept != 0) {
+            VkSparseBufferMemoryBindInfo oi{};
+            oi.buffer = bi.buffer;
+            oi.bindCount = kept;
+            oi.pBinds = s.bufferBinds.data() + blockStart;
+            s.bufferInfos.push_back(oi);
+        }
     }
     const uint32_t added = uint32_t(s.bufferInfos.size()) - infoStart;
-    if (added != in.bufferBindCount || dropped != 0) {
+    if (added != in.bufferBindCount || res.dropped != 0 || res.coalesced != 0 || res.infoMerged) {
         out.bufferBindCount = added;
         out.pBufferBinds = added ? s.bufferInfos.data() + infoStart : nullptr;
     }
-    return dropped;
+    return res;
 }
 
-uint64_t filterImageBinds(DeviceState* ds, const VkBindSparseInfo& in, VkBindSparseInfo& out,
-                          Scratch& s, size_t trackerBase) {
-    if (in.imageBindCount == 0) return 0;
+FilterCounts filterImageBinds(DeviceState* ds, const VkBindSparseInfo& in, VkBindSparseInfo& out,
+                              Scratch& s, size_t trackerBase) {
+    FilterCounts res;
+    if (in.imageBindCount == 0) return res;
     const uint32_t infoStart = uint32_t(s.imageInfos.size());
-    uint64_t dropped = 0;
     const bool checkCustom = ds->customAllocCount.load(std::memory_order_relaxed) != 0;
+    Tracker* openTracker = nullptr;
+    size_t openBlockStart = 0;
+    bool hasOpen = false;
+
+    auto finalizeOpenImage = [&]() {
+        if (!hasOpen) return;
+        if (canCoalesceImageTracker(openTracker)) {
+            res.coalesced += coalesceImageSliceYZ(s.imageBinds, openBlockStart, openTracker->gran,
+                                                  openTracker->tileByteSize);
+            s.imageInfos.back().bindCount = uint32_t(s.imageBinds.size() - openBlockStart);
+        }
+        openTracker = nullptr;
+        hasOpen = false;
+    };
+
     for (uint32_t j = 0; j < in.imageBindCount; ++j) {
         const VkSparseImageMemoryBindInfo& bi = in.pImageBinds[j];
         Tracker* t = s.imgTrackers[trackerBase + j];
-        const size_t blockStart = s.imageBinds.size();
+        const bool sameAsPrev = hasOpen && s.imageInfos.back().image == bi.image;
+        if (!sameAsPrev) finalizeOpenImage();
+        const size_t blockStart = sameAsPrev ? openBlockStart : s.imageBinds.size();
         const size_t retainStart = s.retains.size();
-        uint32_t kept = 0;
+        uint32_t kept = sameAsPrev ? uint32_t(s.imageBinds.size() - openBlockStart) : 0;
+        const bool canMerge = canCoalesceImageTracker(t);
         VkDeviceSize beforeRetained = 0;
         std::unique_lock<SpinLock> resourceLock;
         if (t) {
@@ -602,7 +860,12 @@ uint64_t filterImageBinds(DeviceState* ds, const VkBindSparseInfo& in, VkBindSpa
             const bool noDefer = checkCustom && isCustomAllocMemory(ds, b.memory);
             if (t) s.filtered++;
             if (t && t->filterImage(b, s.retains, noDefer)) {
-                dropped++;
+                res.dropped++;
+                continue;
+            }
+            if (canMerge && kept > 0 &&
+                tryMergeImageX(s.imageBinds.back(), b, t->gran, t->tileByteSize)) {
+                res.coalesced++;
                 continue;
             }
             s.imageBinds.push_back(b);
@@ -613,19 +876,85 @@ uint64_t filterImageBinds(DeviceState* ds, const VkBindSparseInfo& in, VkBindSpa
             s.retainedDelta += int64_t(t->retainedBytes) - int64_t(beforeRetained);
             resourceLock.unlock();
         }
-        if (kept == 0) continue;
-        VkSparseImageMemoryBindInfo oi{};
-        oi.image = bi.image;
-        oi.bindCount = kept;
-        oi.pBinds = s.imageBinds.data() + blockStart;
-        s.imageInfos.push_back(oi);
+        if (sameAsPrev) {
+            s.imageInfos.back().bindCount = kept;
+            res.infoMerged = true;
+        } else if (kept != 0) {
+            VkSparseImageMemoryBindInfo oi{};
+            oi.image = bi.image;
+            oi.bindCount = kept;
+            oi.pBinds = s.imageBinds.data() + blockStart;
+            s.imageInfos.push_back(oi);
+            openTracker = t;
+            openBlockStart = blockStart;
+            hasOpen = true;
+        }
     }
+    finalizeOpenImage();
+
     const uint32_t added = uint32_t(s.imageInfos.size()) - infoStart;
-    if (added != in.imageBindCount || dropped != 0) {
+    if (added != in.imageBindCount || res.dropped != 0 || res.coalesced != 0 || res.infoMerged) {
         out.imageBindCount = added;
         out.pImageBinds = added ? s.imageInfos.data() + infoStart : nullptr;
     }
-    return dropped;
+    return res;
+}
+
+FilterCounts filterOpaqueBinds(const VkBindSparseInfo& in, VkBindSparseInfo& out, Scratch& s,
+                               size_t trackerBase) {
+    FilterCounts res;
+    if (in.imageOpaqueBindCount == 0) return res;
+    const uint32_t infoStart = uint32_t(s.opaqueInfos.size());
+    for (uint32_t j = 0; j < in.imageOpaqueBindCount; ++j) {
+        const VkSparseImageOpaqueMemoryBindInfo& bi = in.pImageOpaqueBinds[j];
+        Tracker* t = s.opaqueTrackers[trackerBase + j];
+        const bool sameAsPrev =
+            s.opaqueInfos.size() > infoStart && s.opaqueInfos.back().image == bi.image;
+        const size_t blockStart = sameAsPrev
+                                      ? size_t(s.opaqueInfos.back().pBinds - s.opaqueBinds.data())
+                                      : s.opaqueBinds.size();
+        uint32_t kept = sameAsPrev ? s.opaqueInfos.back().bindCount : 0;
+        std::unique_lock<SpinLock> resourceLock;
+        if (t && bi.bindCount != 0) {
+            resourceLock = std::unique_lock<SpinLock>(t->mtx);
+            recordTouched(s, t->id, t->retainedBytes);
+        }
+        for (uint32_t k = 0; k < bi.bindCount; ++k) {
+            const VkSparseMemoryBind& b = bi.pBinds[k];
+            if (t) {
+                s.filtered++;
+                if (t->filterOpaque(b)) {
+                    res.dropped++;
+                    continue;
+                }
+            }
+            // Never merge METADATA binds (resourceOffset need not be a linear VA offset).
+            if (kept > 0 && tryMergeMemoryBind(s.opaqueBinds.back(), b, false)) {
+                res.coalesced++;
+                continue;
+            }
+            s.opaqueBinds.push_back(b);
+            kept++;
+        }
+        if (resourceLock.owns_lock()) resourceLock.unlock();
+        if (sameAsPrev) {
+            s.opaqueInfos.back().bindCount = kept;
+            res.infoMerged = true;
+        } else if (kept != 0) {
+            VkSparseImageOpaqueMemoryBindInfo oi{};
+            oi.image = bi.image;
+            oi.bindCount = kept;
+            oi.pBinds = s.opaqueBinds.data() + blockStart;
+            s.opaqueInfos.push_back(oi);
+        }
+    }
+    const uint32_t added = uint32_t(s.opaqueInfos.size()) - infoStart;
+    if (added != in.imageOpaqueBindCount || res.dropped != 0 || res.coalesced != 0 ||
+        res.infoMerged) {
+        out.imageOpaqueBindCount = added;
+        out.pImageOpaqueBinds = added ? s.opaqueInfos.data() + infoStart : nullptr;
+    }
+    return res;
 }
 
 void noteOpaqueBinds(const VkBindSparseInfo& in, const Scratch& s, size_t trackerBase) {
@@ -809,7 +1138,7 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
     Scratch& s = tls();
     size_t totalBufferInfos = 0, totalBufferBinds = 0;
     size_t totalImageInfos = 0, totalImageBinds = 0;
-    size_t totalOpaqueInfos = 0;
+    size_t totalOpaqueInfos = 0, totalOpaqueBinds = 0;
     for (uint32_t i = 0; i < bindInfoCount; ++i) {
         const VkBindSparseInfo& in = pBindInfo[i];
         totalBufferInfos += in.bufferBindCount;
@@ -819,6 +1148,8 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
         for (uint32_t j = 0; j < in.imageBindCount; ++j)
             totalImageBinds += in.pImageBinds[j].bindCount;
         totalOpaqueInfos += in.imageOpaqueBindCount;
+        for (uint32_t j = 0; j < in.imageOpaqueBindCount; ++j)
+            totalOpaqueBinds += in.pImageOpaqueBinds[j].bindCount;
     }
 
     s.clear();
@@ -827,6 +1158,8 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
     s.bufferBinds.reserve(totalBufferBinds);
     s.imageInfos.reserve(totalImageInfos);
     s.imageBinds.reserve(totalImageBinds);
+    s.opaqueInfos.reserve(totalOpaqueInfos);
+    s.opaqueBinds.reserve(totalOpaqueBinds);
     s.bufTrackers.reserve(totalBufferInfos);
     s.imgTrackers.reserve(totalImageInfos);
     s.opaqueTrackers.reserve(totalOpaqueInfos);
@@ -854,6 +1187,8 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
     destroyDeferredResources(ds, resReady);
 
     uint64_t dropped = 0;
+    uint64_t coalesced = 0;
+    bool infoMerged = false;
     size_t bufBase = 0, imgBase = 0, opaqueBase = 0;
     // Filtering runs without mtx; each resource has its own lock.
     for (uint32_t i = 0; i < bindInfoCount; ++i) {
@@ -863,9 +1198,12 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
         if (hasDeviceGroupBindInfo(in)) {
             invalidateDeviceGroupBatch(ds, in, s, bufBase, imgBase, opaqueBase);
         } else {
-            dropped += filterBufferBinds(ds, in, out, s, bufBase);
-            dropped += filterImageBinds(ds, in, out, s, imgBase);
-            noteOpaqueBinds(in, s, opaqueBase);
+            const FilterCounts bf = filterBufferBinds(ds, in, out, s, bufBase);
+            const FilterCounts imf = filterImageBinds(ds, in, out, s, imgBase);
+            const FilterCounts opf = filterOpaqueBinds(in, out, s, opaqueBase);
+            dropped += bf.dropped + imf.dropped + opf.dropped;
+            coalesced += bf.coalesced + imf.coalesced + opf.coalesced;
+            infoMerged = infoMerged || bf.infoMerged || imf.infoMerged || opf.infoMerged;
         }
         bufBase += in.bufferBindCount;
         imgBase += in.imageBindCount;
@@ -875,7 +1213,7 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
     // that was dropped targets a memory an earlier bind already marked.
     markBatchMemories(ds, bindInfoCount, s.infos.data());
 
-    const bool rebuilt = dropped != 0;
+    const bool rebuilt = dropped != 0 || coalesced != 0 || infoMerged;
     const VkBindSparseInfo* callInfos = rebuilt ? s.infos.data() : pBindInfo;
 
     // An empty batch is skipped only when nothing observes it: a fence or
@@ -963,6 +1301,7 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
         hs.bindsSubmitted.fetch_add(1, std::memory_order_relaxed);
     if (fastPath) hs.bindFastPath.fetch_add(1, std::memory_order_relaxed);
     if (dropped != 0) hs.bindsDropped.fetch_add(dropped, std::memory_order_relaxed);
+    if (coalesced != 0) ds->stats.bindsCoalesced.fetch_add(coalesced, std::memory_order_relaxed);
 
     releaseRetained(ds, queue, clockSlot);
     return r;
@@ -1003,7 +1342,7 @@ void releaseRetained(DeviceState* ds, VkQueue queue, int clockSlot) {
                 if (releaseFence != VK_NULL_HANDLE) {
                     syncReleaseBusyCountLocked(ds, 1);
                     released = releaseRetainedLocked(ds, clockSlot, target, safeBefore, r);
-                    if (r.bufferBinds.empty() && r.imageBinds.empty()) {
+                    if (r.rawBufUnbinds.empty() && r.rawImgUnbinds.empty()) {
                         ds->freeReleaseFences.push_back(releaseFence);
                         releaseFence = VK_NULL_HANDLE;
                     } else {
@@ -1021,6 +1360,10 @@ void releaseRetained(DeviceState* ds, VkQueue queue, int clockSlot) {
     destroyDeferredResources(ds, resReady);
     if (releaseFence == VK_NULL_HANDLE) return;
 
+    // Sort and coalesce all released unbinds globally outside ds->mtx so
+    // interleaved tiles merge into minimal 1D/2D/3D driver bind ops.
+    coalesceReleaseBuffers(r);
+    coalesceReleaseImages(r);
     const uint64_t releaseOpCount = uint64_t(r.bufferBinds.size() + r.imageBinds.size());
     r.bufferInfos.reserve(r.bufferGroups.size());
     for (const BufGroup& g : r.bufferGroups) {

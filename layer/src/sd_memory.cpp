@@ -16,6 +16,8 @@ constexpr size_t kPoolRetainKeys = 64;
 
 struct AllocParsed {
     uint32_t flags = 0;
+    uint32_t priorityBits = kDefaultPriorityBits;
+    uint32_t bdaAlignment = 0;
     bool dedicated = false;
     bool cacheable = true;
 };
@@ -30,15 +32,29 @@ AllocParsed parseAlloc(const VkMemoryAllocateInfo* info) {
          p = p->pNext) {
         if (p->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
             a.flags = reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(p)->flags;
+#ifdef VK_EXT_memory_priority
+        } else if (p->sType == VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT) {
+            a.priorityBits = priorityToBits(
+                reinterpret_cast<const VkMemoryPriorityAllocateInfoEXT*>(p)->priority);
+#endif
+#ifdef VK_VALVE_buffer_device_address_allocation_alignment
+        } else if (p->sType ==
+                   VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE) {
+            a.bdaAlignment =
+                reinterpret_cast<const VkBufferDeviceAddressAlignmentAllocateInfoVALVE*>(p)
+                    ->alignment;
+#endif
         } else if (p->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
             a.dedicated = true;
             a.cacheable = false;
         } else {
-            // Import/export and other pNext chains: never recycled.
+            // Import/export, capture address, and unknown pNext chains: never recycled.
             a.cacheable = false;
         }
     }
-    if (a.flags != 0) a.cacheable = false;
+    // Only BDA (without capture-replay, device-mask, or zero-initialize) is safe to pool.
+    constexpr uint32_t kCacheableAllocFlags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    if ((a.flags & ~kCacheableAllocFlags) != 0) a.cacheable = false;
     return a;
 }
 
@@ -94,7 +110,7 @@ void evictOneLocked(DeviceState* ds, std::unordered_map<uint64_t, MemoryRec>::it
     MemoryRec& rec = it->second;
     VkDeviceMemory h = rec.handle;
     if (rec.inPool) {
-        PoolKey pk{rec.typeIndex, rec.allocFlags, rec.size};
+        PoolKey pk{rec.typeIndex, rec.allocFlags, rec.priorityBits, rec.bdaAlignment, rec.size};
         auto pit = ds->pools.find(pk);
         if (pit != ds->pools.end()) {
             auto& deq = pit->second;
@@ -269,7 +285,7 @@ void holdLocked(DeviceState* ds, VkDeviceMemory memory, MemoryRec& rec, bool poo
     rec.dirtyPool = false;
     if (pool) {
         ds->quarantine.push_back(memory);
-        PoolKey key{rec.typeIndex, rec.allocFlags, rec.size};
+        PoolKey key{rec.typeIndex, rec.allocFlags, rec.priorityBits, rec.bdaAlignment, rec.size};
         ds->pools[key].push_back(memory);
     } else {
         rec.cacheable = false;
@@ -345,7 +361,8 @@ VkResult dAllocateMemory(DeviceState* ds, const VkMemoryAllocateInfo* info,
         if (allowReuse || needEvict) {
             std::lock_guard<std::mutex> memLk(ds->memMtx);
             if (allowReuse) {
-                PoolKey key{info->memoryTypeIndex, parsed.flags, info->allocationSize};
+                PoolKey key{info->memoryTypeIndex, parsed.flags, parsed.priorityBits,
+                            parsed.bdaAlignment, info->allocationSize};
                 auto pit = ds->pools.find(key);
                 if (pit != ds->pools.end()) {
                     auto& deq = pit->second;
@@ -418,6 +435,8 @@ VkResult dAllocateMemory(DeviceState* ds, const VkMemoryAllocateInfo* info,
     rec.size = info->allocationSize;
     rec.typeIndex = info->memoryTypeIndex;
     rec.allocFlags = parsed.flags;
+    rec.priorityBits = parsed.priorityBits;
+    rec.bdaAlignment = parsed.bdaAlignment;
     rec.customAlloc = (alloc != nullptr);
     rec.cacheable = parsed.cacheable && !parsed.dedicated && !rec.customAlloc;
     rec.hasAlloc = copyAlloc(alloc, &rec.alloc);
@@ -466,6 +485,18 @@ VkResult dUnmapMemory2(DeviceState* ds, const VkMemoryUnmapInfoKHR* info, bool p
     VkResult r = fn(ds->device, info);
     if (r == VK_SUCCESS && info) setHostMapped(ds, info->memory, false);
     return r;
+}
+#endif
+
+#ifdef VK_EXT_pageable_device_local_memory
+void dSetDeviceMemoryPriorityEXT(DeviceState* ds, VkDeviceMemory memory, float priority) {
+    if (!ds->drv.SetDeviceMemoryPriorityEXT) return;
+    ds->drv.SetDeviceMemoryPriorityEXT(ds->device, memory, priority);
+    if (!ds->cfg.enabled || memory == VK_NULL_HANDLE) return;
+    std::lock_guard<std::mutex> lk(ds->memMtx);
+    auto it = ds->mem.find(keyOf(memory));
+    if (it != ds->mem.end() && !it->second.quarantined)
+        it->second.priorityBits = priorityToBits(priority);
 }
 #endif
 

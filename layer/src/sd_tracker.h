@@ -98,6 +98,7 @@ public:
     VkImage image = VK_NULL_HANDLE;
     VkDeviceSize bufferSize = 0;
     VkDeviceSize pageSize = kBufferPageSize;
+    VkDeviceSize tileByteSize = kImageTileEstimate;
     VkExtent3D gran{1, 1, 1};
     uint32_t aspectMask = 0;
     uint32_t layerCount = 1;
@@ -126,13 +127,16 @@ public:
 
     void initBuffer(VkBuffer b, VkDeviceSize size, VkDeviceSize alignment = kBufferPageSize);
     void initImage(VkImage img, VkExtent3D extent, uint32_t mipLevels, uint32_t layers,
-                   VkExtent3D granularity, uint32_t aspect, bool trackable = true);
+                   VkExtent3D granularity, uint32_t aspect, bool trackable = true,
+                   VkDeviceSize tileBytes = kImageTileEstimate);
 
     // true: the bind changes nothing and can be dropped; false: forward it.
     bool filterBuffer(const VkSparseMemoryBind& bind, std::vector<RetainEvent>& retainOut,
                       bool noDefer = false);
     bool filterImage(const VkSparseImageMemoryBind& bind, std::vector<RetainEvent>& retainOut,
                      bool noDefer = false);
+    // Tracks non-metadata opaque (mip-tail) pages so backing chunks stay poolable.
+    bool filterOpaque(const VkSparseMemoryBind& bind);
 
     bool matches(const BindRecord& expected, uint32_t page) const {
         if (page >= pages.size() || !pages[page].pendingUnbind()) return false;
@@ -142,10 +146,9 @@ public:
 
     // Turn a retained page back into an actually unbound page.
     void markReleased(uint32_t page);
-    void markReleasedTile(uint32_t page, uint32_t mip, uint32_t layer, VkOffset3D off,
-                          VkExtent3D ext);
+    void markReleasedTile(uint32_t page, uint32_t mip, uint32_t layer);
 
-    VkDeviceSize pageByteSize() const { return isImage ? kImageTileEstimate : pageSize; }
+    VkDeviceSize pageByteSize() const { return isImage ? tileByteSize : pageSize; }
 
     bool decodeTile(uint32_t page, uint32_t* mip, uint32_t* layer, uint32_t* x, uint32_t* y,
                     uint32_t* z) const;
@@ -155,8 +158,15 @@ public:
     VkExtent3D tileExtent(uint32_t page) const;
 
 private:
+    struct OpaquePage {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize memoryOffset = 0;
+        uint32_t flags = 0;
+    };
+
     // Live pages per memory handle; the sink hears only zero crossings.
     std::unordered_map<uint64_t, uint32_t> memPages;
+    std::unordered_map<uint64_t, OpaquePage> opaquePages;
     // Populated only on driver bind failure for memories that already had
     // deferred unbinds, so they are never freed while still mapped on the GPU.
     std::vector<uint64_t> errorPinnedMems;
@@ -173,8 +183,11 @@ private:
     uint32_t intern(const BindRecord& r);
     uint32_t internBindRecord(const VkSparseMemoryBind& bind);
     uint32_t internUnboundBuffer(VkDeviceSize resourceOffset, VkDeviceSize size, uint32_t flags);
-    uint32_t internUnboundTile(uint32_t mip, uint32_t layer, VkOffset3D off, VkExtent3D ext);
+    uint32_t internUnboundTile(uint32_t mip, uint32_t layer);
     bool bufferMatches(const BindRecord& rec, const VkSparseMemoryBind& bind, uint32_t page) const;
+    bool imageMatches(const BindRecord& rec, const BindRecord& cand, int64_t tx0, int64_t ty0,
+                      int64_t tz0, int64_t cTilesX, int64_t cTilesY, int64_t tx, int64_t ty,
+                      int64_t tz) const;
     void emitRetains(uint32_t p0, uint32_t p1, std::vector<RetainEvent>& out);
 
     // Open addressing over `records`: slot + 1, zero empty.

@@ -30,6 +30,7 @@ void Tracker::initBuffer(VkBuffer b, VkDeviceSize size, VkDeviceSize alignment) 
     records.clear();
     table.clear();
     tableMask = 0;
+    opaquePages.clear();
     retainedBytes = 0;
 
     uint64_t numPages = size / pageSize + (size % pageSize != 0 ? 1ull : 0ull);
@@ -49,12 +50,14 @@ void Tracker::initBuffer(VkBuffer b, VkDeviceSize size, VkDeviceSize alignment) 
 }
 
 void Tracker::initImage(VkImage img, VkExtent3D extent, uint32_t mipLevels, uint32_t layers,
-                        VkExtent3D granularity, uint32_t aspect, bool trackable) {
+                        VkExtent3D granularity, uint32_t aspect, bool trackable,
+                        VkDeviceSize tileBytes) {
     releaseMemRefs();
     isImage = true;
     hasUntrackedBinds = false;
     image = img;
     buffer = VK_NULL_HANDLE;
+    tileByteSize = tileBytes != 0 ? tileBytes : kImageTileEstimate;
     gran = granularity;
     aspectMask = aspect;
     layerCount = layers ? layers : 1;
@@ -62,6 +65,7 @@ void Tracker::initImage(VkImage img, VkExtent3D extent, uint32_t mipLevels, uint
     table.clear();
     tableMask = 0;
     mips.clear();
+    opaquePages.clear();
     perLayerTiles = 0;
     retainedBytes = 0;
 
@@ -203,20 +207,46 @@ uint32_t Tracker::internUnboundBuffer(VkDeviceSize resourceOffset, VkDeviceSize 
     return intern(r);
 }
 
-uint32_t Tracker::internUnboundTile(uint32_t mip, uint32_t layer, VkOffset3D off, VkExtent3D ext) {
+uint32_t Tracker::internUnboundTile(uint32_t mip, uint32_t layer) {
     BindRecord r{};
     r.memory = VK_NULL_HANDLE;
     r.isImageRegion = true;
     r.mipLevel = mip;
     r.arrayLayer = layer;
     r.aspectMask = aspectMask;
-    r.ox = off.x;
-    r.oy = off.y;
-    r.oz = off.z;
-    r.ew = ext.width;
-    r.eh = ext.height;
-    r.ed = ext.depth;
     return intern(r);
+}
+
+bool Tracker::imageMatches(const BindRecord& rec, const BindRecord& cand, int64_t tx0, int64_t ty0,
+                           int64_t tz0, int64_t cTilesX, int64_t cTilesY, int64_t tx, int64_t ty,
+                           int64_t tz) const {
+    if (!rec.isImageRegion || rec.memory != cand.memory || rec.flags != cand.flags ||
+        rec.aspectMask != cand.aspectMask || rec.mipLevel != cand.mipLevel ||
+        rec.arrayLayer != cand.arrayLayer) {
+        return false;
+    }
+    if (cand.memory == VK_NULL_HANDLE) return true;
+    if (rec.ew == 0 || rec.eh == 0 || rec.ed == 0 || rec.ox < 0 || rec.oy < 0 || rec.oz < 0)
+        return false;
+    if ((uint32_t(rec.ox) % gran.width) != 0 || (uint32_t(rec.oy) % gran.height) != 0 ||
+        (uint32_t(rec.oz) % gran.depth) != 0) {
+        return false;
+    }
+    const int64_t rtx0 = rec.ox / int64_t(gran.width);
+    const int64_t rty0 = rec.oy / int64_t(gran.height);
+    const int64_t rtz0 = rec.oz / int64_t(gran.depth);
+    const int64_t rTilesX = (int64_t(rec.ew) + int64_t(gran.width) - 1) / int64_t(gran.width);
+    const int64_t rTilesY = (int64_t(rec.eh) + int64_t(gran.height) - 1) / int64_t(gran.height);
+    const int64_t rTilesZ = (int64_t(rec.ed) + int64_t(gran.depth) - 1) / int64_t(gran.depth);
+    if (tx < rtx0 || tx >= rtx0 + rTilesX || ty < rty0 || ty >= rty0 + rTilesY || tz < rtz0 ||
+        tz >= rtz0 + rTilesZ) {
+        return false;
+    }
+    const uint64_t rIdx = uint64_t(tz - rtz0) * uint64_t(rTilesX) * uint64_t(rTilesY) +
+                          uint64_t(ty - rty0) * uint64_t(rTilesX) + uint64_t(tx - rtx0);
+    const uint64_t cIdx = uint64_t(tz - tz0) * uint64_t(cTilesX) * uint64_t(cTilesY) +
+                          uint64_t(ty - ty0) * uint64_t(cTilesX) + uint64_t(tx - tx0);
+    return (rec.memoryOffset + rIdx * tileByteSize) == (cand.memoryOffset + cIdx * tileByteSize);
 }
 
 bool Tracker::bufferMatches(const BindRecord& rec, const VkSparseMemoryBind& bind,
@@ -467,13 +497,17 @@ bool Tracker::filterImage(const VkSparseImageMemoryBind& bind, std::vector<Retai
         (tz0 * int64_t(gran.depth) >= z0) &&
         (std::min<int64_t>(int64_t(ml.depth), tz1 * int64_t(gran.depth)) <= z1);
 
+    const int64_t cTilesX = tx1 - tx0;
+    const int64_t cTilesY = ty1 - ty0;
     bool redundant = allFull;
     for (int64_t tz = tz0; tz < tz1 && redundant; ++tz)
         for (int64_t ty = ty0; ty < ty1 && redundant; ++ty) {
             const uint32_t row = layerBase + uint32_t(tz * plane + ty * ml.tilesX);
             for (int64_t tx = tx0; tx < tx1; ++tx) {
                 const uint32_t r = pages[row + uint32_t(tx)].record();
-                if (r == kRecUnknown || !(records[r] == cand)) {
+                if (r == kRecUnknown ||
+                    (!(records[r] == cand) && !imageMatches(records[r], cand, tx0, ty0, tz0,
+                                                            cTilesX, cTilesY, tx, ty, tz))) {
                     redundant = false;
                     break;
                 }
@@ -561,10 +595,56 @@ bool Tracker::filterImage(const VkSparseImageMemoryBind& bind, std::vector<Retai
     return false;
 }
 
-void Tracker::markReleasedTile(uint32_t page, uint32_t mip, uint32_t layer, VkOffset3D off,
-                               VkExtent3D ext) {
+bool Tracker::filterOpaque(const VkSparseMemoryBind& bind) {
+    if (bind.size == 0) return false;
+    constexpr uint64_t kMaxOpaqueBindPages = 4096;
+    constexpr size_t kMaxOpaquePages = 65536;
+    if (!isImage || !trackingEnabled || tileByteSize == 0 ||
+        (bind.flags & VK_SPARSE_MEMORY_BIND_METADATA_BIT) != 0 ||
+        (bind.resourceOffset % tileByteSize) != 0 || (bind.size % tileByteSize) != 0) {
+        noteUntrackedBind(bind.memory);
+        return false;
+    }
+    const uint64_t pageCount = bind.size / tileByteSize;
+    if (pageCount == 0 || pageCount > kMaxOpaqueBindPages ||
+        opaquePages.size() + pageCount > kMaxOpaquePages) {
+        noteUntrackedBind(bind.memory);
+        return false;
+    }
+
+    const uint64_t basePage = bind.resourceOffset / tileByteSize;
+    const VkDeviceSize memBase = bind.memory ? bind.memoryOffset : 0;
+    bool redundant = true;
+    for (uint64_t k = 0; k < pageCount; ++k) {
+        auto it = opaquePages.find(basePage + k);
+        if (it == opaquePages.end() || it->second.memory != bind.memory ||
+            it->second.flags != bind.flags ||
+            (bind.memory != VK_NULL_HANDLE &&
+             it->second.memoryOffset != memBase + k * tileByteSize)) {
+            redundant = false;
+            break;
+        }
+    }
+    if (redundant) return true;
+
+    for (uint64_t k = 0; k < pageCount; ++k) {
+        OpaquePage& op = opaquePages[basePage + k];
+        const VkDeviceMemory oldMem = op.memory;
+        const VkDeviceMemory newMem = bind.memory;
+        if (oldMem != newMem) {
+            if (newMem != VK_NULL_HANDLE) addMemRef(keyOf(newMem));
+            if (oldMem != VK_NULL_HANDLE) subMemRef(keyOf(oldMem));
+        }
+        op.memory = newMem;
+        op.memoryOffset = newMem ? (memBase + k * tileByteSize) : 0;
+        op.flags = bind.flags;
+    }
+    return false;
+}
+
+void Tracker::markReleasedTile(uint32_t page, uint32_t mip, uint32_t layer) {
     if (page >= pages.size()) return;
-    const uint32_t rec = internUnboundTile(mip, layer, off, ext);
+    const uint32_t rec = internUnboundTile(mip, layer);
     setRecord(page, rec, false);
 }
 
@@ -573,12 +653,10 @@ void Tracker::markReleased(uint32_t page) {
     if (isImage) {
         uint32_t m, l, x, y, z;
         if (!decodeTile(page, &m, &l, &x, &y, &z)) return;
-        VkOffset3D off{};
-        VkExtent3D ext{};
-        tileGeometry(m, x, y, z, &off, &ext);
-        markReleasedTile(page, m, l, off, ext);
+        markReleasedTile(page, m, l);
     } else {
-        const uint32_t rec = internUnboundBuffer(VkDeviceSize(page) * pageSize, pageSize, 0);
+        const VkDeviceSize fullSize = std::max(bufferSize, VkDeviceSize(pages.size()) * pageSize);
+        const uint32_t rec = internUnboundBuffer(0, fullSize, 0);
         setRecord(page, rec, false);
     }
 }
@@ -633,6 +711,10 @@ void Tracker::invalidateAll() {
     }
     for (uint32_t p = 0; p < pages.size(); ++p)
         setRecord(p, kRecUnknown, false);
+    for (const auto& entry : opaquePages) {
+        if (entry.second.memory != VK_NULL_HANDLE) subMemRef(keyOf(entry.second.memory));
+    }
+    opaquePages.clear();
 }
 
 // Only writer of a page's record, so memory counts and retainedBytes stay exact.

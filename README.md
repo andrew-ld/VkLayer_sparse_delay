@@ -156,8 +156,9 @@ Sparse binds and releases:
 - `bindCalls`, `binds`, `bindsSkipped`, `bindFastPath`: total `vkQueueBindSparse`
   calls, calls sent to the driver, calls skipped completely, and calls handled
   without the main device lock.
-- `filtered`, `dropped`, `retainedUnbinds`: bind items checked, bind/unbind items
-  dropped, and held unbind ranges recorded.
+- `filtered`, `dropped`, `bindsCoalesced`, `retainedUnbinds`: bind items
+  checked, bind/unbind items dropped, neighboring incoming binds merged into
+  bigger ranges, and held unbind ranges recorded.
 - `releases`, `releaseTiles`, `releaseOps`, `releaseCoalesced`,
   `releaseDeferred`, `releasedMB`: release submits sent to the driver, total
   tiles unmapped, bind ops sent after merging, tiles merged

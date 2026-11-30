@@ -35,6 +35,7 @@ struct QueueLane {
 
     std::vector<ProbeSlot> slots;
     uint32_t next = 0;
+    uint32_t inFlightCount = 0;   // slots with inFlight == true
     uint64_t safeIndex = 0;       // tracked submits <= safeIndex completed
     uint64_t lastSubmitIndex = 0; // highest succeeded submit index on this lane
     uint32_t pendingCalls = 0;    // active calls between beginSubmit and endSubmit

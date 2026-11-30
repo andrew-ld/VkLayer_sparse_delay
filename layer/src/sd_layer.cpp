@@ -154,11 +154,15 @@ VKAPI_ATTR VkResult VKAPI_CALL hCreateDevice(VkPhysicalDevice physicalDevice,
     loadFn(nextGDPA, *pDevice, "vkMapMemory2KHR", fns.MapMemory2KHR);
     loadFn(nextGDPA, *pDevice, "vkUnmapMemory2KHR", fns.UnmapMemory2KHR);
 #endif
+#ifdef VK_EXT_pageable_device_local_memory
+    loadFn(nextGDPA, *pDevice, "vkSetDeviceMemoryPriorityEXT", fns.SetDeviceMemoryPriorityEXT);
+#endif
     loadFn(nextGDPA, *pDevice, "vkCreateImage", fns.CreateImage);
     loadFn(nextGDPA, *pDevice, "vkDestroyImage", fns.DestroyImage);
     loadFn(nextGDPA, *pDevice, "vkCreateBuffer", fns.CreateBuffer);
     loadFn(nextGDPA, *pDevice, "vkDestroyBuffer", fns.DestroyBuffer);
     loadFn(nextGDPA, *pDevice, "vkGetBufferMemoryRequirements", fns.GetBufferMemoryRequirements);
+    loadFn(nextGDPA, *pDevice, "vkGetImageMemoryRequirements", fns.GetImageMemoryRequirements);
     loadFn(nextGDPA, *pDevice, "vkGetImageSparseMemoryRequirements",
            fns.GetImageSparseMemoryRequirements);
     loadFn(nextGDPA, *pDevice, "vkQueueBindSparse", fns.QueueBindSparse);
@@ -297,6 +301,15 @@ VKAPI_ATTR VkResult VKAPI_CALL hUnmapMemory2KHR(VkDevice device,
     DeviceState* ds = findDevice(device);
     if (!ds) return VK_ERROR_INITIALIZATION_FAILED;
     return dUnmapMemory2(ds, pMemoryUnmapInfo, true);
+}
+#endif
+
+#ifdef VK_EXT_pageable_device_local_memory
+VKAPI_ATTR void VKAPI_CALL hSetDeviceMemoryPriorityEXT(VkDevice device, VkDeviceMemory memory,
+                                                       float priority) {
+    DeviceState* ds = findDevice(device);
+    if (!ds) return;
+    dSetDeviceMemoryPriorityEXT(ds, memory, priority);
 }
 #endif
 
@@ -458,6 +471,11 @@ bool matchOptDeviceHook(const char* pName, DeviceState* ds, VkDevice device,
 #ifdef VK_KHR_map_memory2
     if (matchOpt("vkMapMemory2KHR", &DriverFns::MapMemory2KHR, hMapMemory2KHR)) return true;
     if (matchOpt("vkUnmapMemory2KHR", &DriverFns::UnmapMemory2KHR, hUnmapMemory2KHR)) return true;
+#endif
+#ifdef VK_EXT_pageable_device_local_memory
+    if (matchOpt("vkSetDeviceMemoryPriorityEXT", &DriverFns::SetDeviceMemoryPriorityEXT,
+                 hSetDeviceMemoryPriorityEXT))
+        return true;
 #endif
     return false;
 }

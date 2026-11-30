@@ -30,6 +30,7 @@ void SafetyClock::destroyLaneLocked(QueueLane& lane) {
         s.fence = VK_NULL_HANDLE;
     }
     lane.slots.clear();
+    lane.inFlightCount = 0;
 }
 
 void SafetyClock::destroy() {
@@ -66,22 +67,26 @@ int SafetyClock::slot(VkQueue queue, QueueKind kind) {
 }
 
 void SafetyClock::pollLaneLocked(QueueLane& lane) {
-    if (lane.broken || !drv_ || !drv_->GetFenceStatus) return;
+    if (lane.inFlightCount == 0 || lane.broken || !drv_ || !drv_->GetFenceStatus) return;
     for (auto& s : lane.slots) {
         if (!s.inFlight || s.fence == VK_NULL_HANDLE) continue;
         if (drv_->GetFenceStatus(device_, s.fence) == VK_SUCCESS) {
             lane.safeIndex = std::max(lane.safeIndex, s.index);
             s.inFlight = false;
+            lane.inFlightCount--;
             inFlight_.fetch_sub(1, std::memory_order_release);
+            if (lane.inFlightCount == 0) break;
         }
     }
 }
 
 void SafetyClock::idleLaneLocked(QueueLane& lane) {
     lane.safeIndex = std::max(lane.safeIndex, lane.lastSubmitIndex);
+    if (lane.inFlightCount == 0) return;
     for (auto& s : lane.slots) {
         if (s.inFlight) {
             s.inFlight = false;
+            lane.inFlightCount--;
             inFlight_.fetch_sub(1, std::memory_order_release);
         }
     }
@@ -93,17 +98,29 @@ ProbeSlot* SafetyClock::acquireSlotLocked(QueueLane& lane) {
         return nullptr;
     }
 
-    pollLaneLocked(lane);
+    auto findFree = [&]() -> ProbeSlot* {
+        if (lane.inFlightCount >= lane.slots.size()) return nullptr;
+        const uint32_t count = uint32_t(lane.slots.size());
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t at = (lane.next + i) % count;
+            if (lane.slots[at].inFlight) continue;
+            lane.next = (at + 1) % count;
+            return &lane.slots[at];
+        }
+        return nullptr;
+    };
 
-    const uint32_t count = uint32_t(lane.slots.size());
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t at = (lane.next + i) % count;
-        if (lane.slots[at].inFlight) continue;
-        lane.next = (at + 1) % count;
-        return &lane.slots[at];
+    if (ProbeSlot* freeSlot = findFree()) return freeSlot;
+
+    // Only poll when every allocated slot is in flight and a small ring exists,
+    // avoiding O(inFlight) GetFenceStatus ioctls on every queue submission.
+    constexpr uint32_t kMinRingSlots = 8;
+    if (lane.slots.size() >= kMinRingSlots) {
+        pollLaneLocked(lane);
+        if (ProbeSlot* freeSlot = findFree()) return freeSlot;
     }
 
-    if (count >= QueueLane::kMaxSlots) {
+    if (lane.slots.size() >= QueueLane::kMaxSlots) {
         // All probe slots are in flight: wait on the oldest probe so we never
         // drop a fence and wedge safeBound().
         ProbeSlot* oldest = nullptr;
@@ -166,6 +183,7 @@ void SafetyClock::issueLocked(QueueProbe& q, bool isSparseBind, uint64_t submitI
         return;
     }
     probe->inFlight = true;
+    lane.inFlightCount++;
     inFlight_.fetch_add(1, std::memory_order_release);
 }
 
