@@ -1,12 +1,55 @@
-// sd_device.cpp -- device lifecycle and per-memory reference counts.
-#include "sd_device.h"
+// vkt_device.cpp -- device lifecycle and per-memory reference counts.
+#include "vkt_device.h"
 
 #include <atomic>
 
-#include "sd_internal.h"
-#include "sd_util.h"
+#include "vkt_internal.h"
+#include "vkt_util.h"
 
-namespace sdelay {
+namespace vktuning {
+
+namespace {
+
+bool hasRequiredSparseFns(const DriverFns& drv) {
+    return drv.AllocateMemory && drv.FreeMemory && drv.CreateImage && drv.DestroyImage &&
+           drv.CreateBuffer && drv.DestroyBuffer && drv.QueueBindSparse && drv.QueueSubmit &&
+           drv.DeviceWaitIdle && drv.CreateFence && drv.DestroyFence && drv.GetFenceStatus &&
+           drv.ResetFences && drv.GetImageSparseMemoryRequirements;
+}
+
+bool isSparseBindingEnabled(const VkDeviceCreateInfo* ci) {
+    if (!ci) return false;
+    if (ci->pEnabledFeatures && ci->pEnabledFeatures->sparseBinding) return true;
+    const auto* f2 = findPNext<VkPhysicalDeviceFeatures2>(
+        ci->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+    return f2 && f2->features.sparseBinding;
+}
+
+void destroyResourceCache(DeviceState* ds) {
+    for (const auto& c : ds->cache) {
+        if (c.isImage && c.image != VK_NULL_HANDLE)
+            ds->drv.DestroyImage(ds->device, c.image, nullptr);
+        else if (!c.isImage && c.buffer != VK_NULL_HANDLE)
+            ds->drv.DestroyBuffer(ds->device, c.buffer, nullptr);
+    }
+    ds->cache.clear();
+    ds->cacheIndex.clear();
+    ds->cacheFree.clear();
+    ds->cacheFifo.clear();
+}
+
+void destroyQuarantinedMemory(DeviceState* ds) {
+    std::lock_guard<std::mutex> memLk(ds->memMtx);
+    for (auto& entry : ds->mem) {
+        MemoryRec& rec = entry.second;
+        if (rec.quarantined && ds->drv.FreeMemory)
+            ds->drv.FreeMemory(ds->device, rec.handle, rec.hasAlloc ? &rec.alloc : nullptr);
+    }
+    ds->mem.clear();
+    ds->memTrackers.clear();
+}
+
+} // namespace
 
 DevicePtr deviceCreate(VkInstance instance, VkPhysicalDevice phys, VkDevice device,
                        const VkDeviceCreateInfo* ci, const DriverFns* fns) {
@@ -18,35 +61,19 @@ DevicePtr deviceCreate(VkInstance instance, VkPhysicalDevice phys, VkDevice devi
     ds->cfg = Config::fromEnv();
     ds->clock.init(&ds->drv, device);
 
-    const bool ok = ds->drv.AllocateMemory && ds->drv.FreeMemory && ds->drv.CreateImage &&
-                    ds->drv.DestroyImage && ds->drv.CreateBuffer && ds->drv.DestroyBuffer &&
-                    ds->drv.QueueBindSparse && ds->drv.QueueSubmit && ds->drv.DeviceWaitIdle &&
-                    ds->drv.CreateFence && ds->drv.DestroyFence && ds->drv.GetFenceStatus &&
-                    ds->drv.ResetFences && ds->drv.GetImageSparseMemoryRequirements;
-    if (!ok) {
+    if (!hasRequiredSparseFns(ds->drv)) {
         logMsg(ds->cfg, "missing driver entry points, running as pass-through");
         ds->cfg.enabled = false;
-    } else if (ds->cfg.enabled) {
-        // Sparse binding only exists when the application enabled the feature.
-        bool sparseEnabled = false;
-        const VkPhysicalDeviceFeatures* f = ci ? ci->pEnabledFeatures : nullptr;
-        if (f && f->sparseBinding) sparseEnabled = true;
-        if (ci) {
-            const auto* f2 = findPNext<VkPhysicalDeviceFeatures2>(
-                ci->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
-            if (f2 && f2->features.sparseBinding) sparseEnabled = true;
-        }
-        if (!sparseEnabled) {
-            logMsg(ds->cfg, "device does not enable sparseBinding, running as pass-through");
-            ds->cfg.enabled = false;
-        }
+    } else if (ds->cfg.enabled && !isSparseBindingEnabled(ci)) {
+        logMsg(ds->cfg, "device does not enable sparseBinding, running as pass-through");
+        ds->cfg.enabled = false;
     }
-    if (ds->cfg.enabled)
+    if (ds->cfg.enabled) {
         logMsg(ds->cfg,
                "active (quarantine %llu MB, retained %llu MB, deferUnbind %d, resourceCache %d)",
-               (unsigned long long)(ds->cfg.quarantineBudget >> 20),
-               (unsigned long long)(ds->cfg.retainedBudget >> 20), (int)ds->cfg.deferUnbind,
-               (int)ds->cfg.resourceCache);
+               asUll(ds->cfg.quarantineBudget >> 20), asUll(ds->cfg.retainedBudget >> 20),
+               int(ds->cfg.deferUnbind), int(ds->cfg.resourceCache));
+    }
     return ds;
 }
 
@@ -76,6 +103,8 @@ void DeviceState::markUncacheable(uint64_t key) {
 void deviceDestroy(DeviceState* ds) {
     if (!ds) return;
     if (!ds->cfg.enabled) {
+        if (ds->cfg.paceEnabled) deviceReport(ds);
+        pacerDeviceDestroy(ds);
         ds->clock.destroy();
         delete ds;
         return;
@@ -83,40 +112,22 @@ void deviceDestroy(DeviceState* ds) {
 
     if (ds->drv.DeviceWaitIdle) ds->drv.DeviceWaitIdle(ds->device);
     ds->clock.allIdle();
-
-    for (auto& c : ds->cache) {
-        if (c.isImage && c.image != VK_NULL_HANDLE)
-            ds->drv.DestroyImage(ds->device, c.image, nullptr);
-        else if (!c.isImage && c.buffer != VK_NULL_HANDLE)
-            ds->drv.DestroyBuffer(ds->device, c.buffer, nullptr);
-    }
-    ds->cache.clear();
-    ds->cacheIndex.clear();
-    ds->cacheFree.clear();
-    ds->cacheFifo.clear();
+    destroyResourceCache(ds);
 
     std::vector<DeferredResDestroy> pendingRes;
     {
         std::lock_guard<std::mutex> lk(ds->mtx);
         releaseAllPendingLocked(ds);
         collectReadyResDestroysLocked(ds, pendingRes);
-        for (VkFence f : ds->freeReleaseFences)
+        for (VkFence f : ds->freeReleaseFences) {
             if (f != VK_NULL_HANDLE && ds->drv.DestroyFence)
                 ds->drv.DestroyFence(ds->device, f, nullptr);
+        }
         ds->freeReleaseFences.clear();
     }
     destroyDeferredResources(ds, pendingRes);
+    destroyQuarantinedMemory(ds);
 
-    {
-        std::lock_guard<std::mutex> memLk(ds->memMtx);
-        for (auto& entry : ds->mem) {
-            MemoryRec& rec = entry.second;
-            if (rec.quarantined && ds->drv.FreeMemory)
-                ds->drv.FreeMemory(ds->device, rec.handle, rec.hasAlloc ? &rec.alloc : nullptr);
-        }
-        ds->mem.clear();
-        ds->memTrackers.clear();
-    }
     ds->pools.clear();
     ds->quarantine.clear();
     ds->nonCacheableQuarantine.clear();
@@ -139,7 +150,8 @@ void deviceDestroy(DeviceState* ds) {
 
     ds->clock.destroy();
     deviceReport(ds);
+    pacerDeviceDestroy(ds);
     delete ds; // reached through DeviceStateDeleter
 }
 
-} // namespace sdelay
+} // namespace vktuning

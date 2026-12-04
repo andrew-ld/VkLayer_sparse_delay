@@ -1,4 +1,4 @@
-// sd_clock.h -- tracks when submitted GPU work has completed.
+// vkt_clock.h -- tracks when submitted GPU work has completed.
 //
 // Command submits (vkQueueSubmit/2) and sparse binds (vkQueueBindSparse) run on
 // independent timelines per queue, so each lane carries its own zero-command
@@ -14,7 +14,9 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 
-namespace sdelay {
+#include "vkt_constants.h"
+
+namespace vktuning {
 
 struct DriverFns;
 
@@ -31,7 +33,7 @@ struct ProbeSlot {
 };
 
 struct QueueLane {
-    static constexpr uint32_t kMaxSlots = 4096;
+    static constexpr uint32_t kMaxSlots = kClockMaxLaneSlots;
 
     std::vector<ProbeSlot> slots;
     uint32_t next = 0;
@@ -70,12 +72,14 @@ public:
     uint64_t index() const { return index_.load(std::memory_order_relaxed); }
 
 private:
-    static constexpr size_t kFastSlots = 64;
+    static constexpr size_t kFastSlots = kClockFastSlots;
 
     void clearFastSlots();
     void destroyLaneLocked(QueueLane& lane);
     void pollLaneLocked(QueueLane& lane);
     void idleLaneLocked(QueueLane& lane);
+    ProbeSlot* findFreeSlotLocked(QueueLane& lane);
+    ProbeSlot* waitOldestSlotLocked(QueueLane& lane);
     ProbeSlot* acquireSlotLocked(QueueLane& lane);
     void issueLocked(QueueProbe& q, bool isSparseBind, uint64_t submitIndex);
 
@@ -92,4 +96,4 @@ private:
     std::vector<std::unique_ptr<QueueProbe>> queues_;
 };
 
-} // namespace sdelay
+} // namespace vktuning

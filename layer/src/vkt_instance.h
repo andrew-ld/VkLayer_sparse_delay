@@ -1,4 +1,4 @@
-// sd_instance.h -- per-VkInstance layer state and synchronized handle lookups.
+// vkt_instance.h -- per-VkInstance layer state and synchronized handle lookups.
 #pragma once
 
 #include <memory>
@@ -7,14 +7,26 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
 
-#include "sd_device.h"
+#include "vkt_device.h"
 
-namespace sdelay {
+namespace vktuning {
 
 struct LayerInstance {
     VkInstance instance = VK_NULL_HANDLE;
     PFN_vkGetInstanceProcAddr nextGIPA = nullptr;
     PFN_GetPhysicalDeviceProcAddr nextPDPA = nullptr;
+
+    Config cfg;
+    bool pacerSupported = false;
+
+    PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2 = nullptr;
+    PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR GetPhysicalDeviceSurfacePresentModesKHR = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR GetPhysicalDeviceSurfaceCapabilities2KHR =
+        nullptr;
+    PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR
+        GetPhysicalDeviceCalibrateableTimeDomainsKHR = nullptr;
 
     std::mutex mtx; // guards `devices`
     std::vector<DevicePtr> devices;
@@ -31,7 +43,8 @@ void addDevice(LayerInstance* li, DevicePtr ds);
 DevicePtr takeDevice(VkDevice device);
 DeviceState* findDevice(VkDevice device);
 
-// Device creation passes no instance handle, so query each instance.
+// Device creation and physical-device hooks pass no instance handle.
 LayerInstance* instanceOfPhysicalDevice(VkPhysicalDevice physicalDevice);
+void registerPhysicalDevice(VkPhysicalDevice physicalDevice, LayerInstance* li);
 
-} // namespace sdelay
+} // namespace vktuning

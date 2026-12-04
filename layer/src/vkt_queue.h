@@ -1,13 +1,13 @@
-// sd_queue.h -- queue registry: which device and clock slot a VkQueue belongs to.
+// vkt_queue.h -- queue registry: which device and clock slot a VkQueue belongs to.
 #pragma once
 
 #include <cstdint>
 #include <vulkan/vulkan.h>
 
-#include "sd_clock.h"
-#include "sd_device.h"
+#include "vkt_clock.h"
+#include "vkt_device.h"
 
-namespace sdelay {
+namespace vktuning {
 
 struct QueueInfo {
     DeviceState* ds = nullptr;
@@ -25,4 +25,4 @@ uint64_t beginSubmitted(const QueueInfo& qi, bool isSparseBind = false);
 void endSubmitted(const QueueInfo& qi, uint64_t submitIndex, bool succeeded,
                   bool isSparseBind = false);
 
-} // namespace sdelay
+} // namespace vktuning

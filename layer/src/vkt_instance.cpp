@@ -1,5 +1,5 @@
-// sd_instance.cpp -- synchronized per-instance registry and wait-free device lookup.
-#include "sd_instance.h"
+// vkt_instance.cpp -- synchronized per-instance registry and wait-free device lookup.
+#include "vkt_instance.h"
 
 #include <algorithm>
 #include <atomic>
@@ -7,9 +7,9 @@
 #include <shared_mutex>
 #include <vector>
 
-#include "sd_util.h"
+#include "vkt_util.h"
 
-namespace sdelay {
+namespace vktuning {
 
 namespace {
 
@@ -22,6 +22,15 @@ struct DeviceSlot {
 
 HandleRegistry<DeviceSlot, 64>& devRegistry() {
     static HandleRegistry<DeviceSlot, 64> reg;
+    return reg;
+}
+
+struct PhysSlot {
+    std::atomic<LayerInstance*> li{nullptr};
+};
+
+HandleRegistry<PhysSlot, 32>& physRegistry() {
+    static HandleRegistry<PhysSlot, 32> reg;
     return reg;
 }
 
@@ -69,15 +78,19 @@ std::unique_ptr<LayerInstance> unlinkInstance(VkInstance instance) {
     }
     for (const DevicePtr& d : out->devices)
         unregisterDevice(d->device);
+    LayerInstance* rawLi = out.get();
+    physRegistry().eraseIf(
+        [rawLi](uint64_t, const PhysSlot& s) {
+            return s.li.load(std::memory_order_relaxed) == rawLi;
+        },
+        [](PhysSlot& s) { s.li.store(nullptr, std::memory_order_relaxed); });
     return out;
 }
 
 LayerInstance* findInstance(VkInstance instance) {
     if (instance == VK_NULL_HANDLE) return nullptr;
     std::shared_lock<std::shared_mutex> lk(g_instanceMtx);
-    auto it = std::find_if(g_instances.begin(), g_instances.end(),
-                           [&](const auto& li) { return li->instance == instance; });
-    return it == g_instances.end() ? nullptr : it->get();
+    return findInstanceLocked(instance);
 }
 
 PFN_vkGetInstanceProcAddr nextGIPAFor(VkInstance instance) {
@@ -129,20 +142,42 @@ DeviceState* findDevice(VkDevice device) {
     return out;
 }
 
+void registerPhysicalDevice(VkPhysicalDevice physicalDevice, LayerInstance* li) {
+    if (physicalDevice == VK_NULL_HANDLE || !li) return;
+    physRegistry().insert(
+        keyOf(physicalDevice),
+        [li](PhysSlot& s) {
+            s.li.store(li, std::memory_order_relaxed);
+            return true;
+        },
+        [li](PhysSlot& s) { s.li.store(li, std::memory_order_relaxed); });
+}
+
 LayerInstance* instanceOfPhysicalDevice(VkPhysicalDevice physicalDevice) {
     if (physicalDevice == VK_NULL_HANDLE) return nullptr;
+    LayerInstance* cached = nullptr;
+    if (physRegistry().find(keyOf(physicalDevice), [&](const PhysSlot& s) {
+            cached = s.li.load(std::memory_order_relaxed);
+            return cached != nullptr;
+        }))
+        return cached;
+
     std::shared_lock<std::shared_mutex> ilk(g_instanceMtx);
     for (const auto& li : g_instances) {
         auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
             li->nextGIPA(li->instance, "vkEnumeratePhysicalDevices"));
-        if (!enumerate) continue;
-        uint32_t count = 0;
-        if (enumerate(li->instance, &count, nullptr) != VK_SUCCESS || count == 0) continue;
-        std::vector<VkPhysicalDevice> found(count);
-        if (enumerate(li->instance, &count, found.data()) != VK_SUCCESS) continue;
-        if (std::find(found.begin(), found.end(), physicalDevice) != found.end()) return li.get();
+        std::vector<VkPhysicalDevice> found;
+        if (!enumerate ||
+            !vkEnumerate(
+                [&](uint32_t* n, VkPhysicalDevice* p) { return enumerate(li->instance, n, p); },
+                &found))
+            continue;
+        if (std::find(found.begin(), found.end(), physicalDevice) != found.end()) {
+            registerPhysicalDevice(physicalDevice, li.get());
+            return li.get();
+        }
     }
     return nullptr;
 }
 
-} // namespace sdelay
+} // namespace vktuning

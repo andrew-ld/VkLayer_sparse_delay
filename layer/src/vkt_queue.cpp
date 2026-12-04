@@ -1,11 +1,11 @@
-// sd_queue.cpp -- process-wide wait-free queue registry and submit bracketing.
-#include "sd_queue.h"
+// vkt_queue.cpp -- process-wide wait-free queue registry and submit bracketing.
+#include "vkt_queue.h"
 
 #include <atomic>
 
-#include "sd_util.h"
+#include "vkt_util.h"
 
-namespace sdelay {
+namespace vktuning {
 
 namespace {
 
@@ -69,4 +69,4 @@ void endSubmitted(const QueueInfo& qi, uint64_t submitIndex, bool succeeded, boo
     qi.ds->clock.endSubmit(qi.clockSlot, submitIndex, succeeded, isSparseBind);
 }
 
-} // namespace sdelay
+} // namespace vktuning

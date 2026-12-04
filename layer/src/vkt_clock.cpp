@@ -1,11 +1,11 @@
-// sd_clock.cpp -- zero-command fence probes for GPU completion tracking.
-#include "sd_clock.h"
+// vkt_clock.cpp -- zero-command fence probes for GPU completion tracking.
+#include "vkt_clock.h"
 
 #include <algorithm>
 
-#include "sd_driver.h"
+#include "vkt_driver.h"
 
-namespace sdelay {
+namespace vktuning {
 
 void SafetyClock::clearFastSlots() {
     for (auto& fs : fastSlots_)
@@ -92,51 +92,51 @@ void SafetyClock::idleLaneLocked(QueueLane& lane) {
     }
 }
 
+ProbeSlot* SafetyClock::findFreeSlotLocked(QueueLane& lane) {
+    if (lane.inFlightCount >= lane.slots.size()) return nullptr;
+    const uint32_t count = uint32_t(lane.slots.size());
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t at = (lane.next + i) % count;
+        if (lane.slots[at].inFlight) continue;
+        lane.next = (at + 1) % count;
+        return &lane.slots[at];
+    }
+    return nullptr;
+}
+
+ProbeSlot* SafetyClock::waitOldestSlotLocked(QueueLane& lane) {
+    // All probe slots are in flight: wait on the oldest probe so we never
+    // drop a fence and wedge safeBound().
+    ProbeSlot* oldest = nullptr;
+    for (auto& s : lane.slots) {
+        if (s.inFlight && s.fence != VK_NULL_HANDLE && (!oldest || s.index < oldest->index))
+            oldest = &s;
+    }
+    if (oldest && drv_->WaitForFences &&
+        drv_->WaitForFences(device_, 1, &oldest->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) {
+        pollLaneLocked(lane);
+        if (!oldest->inFlight) return oldest;
+    }
+    lane.broken = true;
+    return nullptr;
+}
+
 ProbeSlot* SafetyClock::acquireSlotLocked(QueueLane& lane) {
     if (!drv_ || !drv_->CreateFence || !drv_->GetFenceStatus || !drv_->ResetFences) {
         lane.broken = true;
         return nullptr;
     }
 
-    auto findFree = [&]() -> ProbeSlot* {
-        if (lane.inFlightCount >= lane.slots.size()) return nullptr;
-        const uint32_t count = uint32_t(lane.slots.size());
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t at = (lane.next + i) % count;
-            if (lane.slots[at].inFlight) continue;
-            lane.next = (at + 1) % count;
-            return &lane.slots[at];
-        }
-        return nullptr;
-    };
-
-    if (ProbeSlot* freeSlot = findFree()) return freeSlot;
+    if (ProbeSlot* freeSlot = findFreeSlotLocked(lane)) return freeSlot;
 
     // Only poll when every allocated slot is in flight and a small ring exists,
     // avoiding O(inFlight) GetFenceStatus ioctls on every queue submission.
-    constexpr uint32_t kMinRingSlots = 8;
-    if (lane.slots.size() >= kMinRingSlots) {
+    if (lane.slots.size() >= kClockMinRingSlots) {
         pollLaneLocked(lane);
-        if (ProbeSlot* freeSlot = findFree()) return freeSlot;
+        if (ProbeSlot* freeSlot = findFreeSlotLocked(lane)) return freeSlot;
     }
 
-    if (lane.slots.size() >= QueueLane::kMaxSlots) {
-        // All probe slots are in flight: wait on the oldest probe so we never
-        // drop a fence and wedge safeBound().
-        ProbeSlot* oldest = nullptr;
-        for (auto& s : lane.slots) {
-            if (s.inFlight && s.fence != VK_NULL_HANDLE && (!oldest || s.index < oldest->index)) {
-                oldest = &s;
-            }
-        }
-        if (oldest && drv_->WaitForFences &&
-            drv_->WaitForFences(device_, 1, &oldest->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) {
-            pollLaneLocked(lane);
-            if (!oldest->inFlight) return oldest;
-        }
-        lane.broken = true;
-        return nullptr;
-    }
+    if (lane.slots.size() >= QueueLane::kMaxSlots) return waitOldestSlotLocked(lane);
 
     VkFenceCreateInfo fi{};
     fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -294,4 +294,4 @@ void SafetyClock::queueIdle(int qi) {
     });
 }
 
-} // namespace sdelay
+} // namespace vktuning

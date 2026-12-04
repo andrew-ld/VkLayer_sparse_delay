@@ -1,19 +1,19 @@
 {
     "file_format_version": "1.1.2",
     "layer": {
-        "name": "VK_LAYER_SPARSE_DELAY_deferred",
+        "name": "vkLayer_tuning",
         "type": "GLOBAL",
-        "library_path": "@SPARSE_DELAY_LIBRARY_PATH@",
+        "library_path": "@VKT_LIBRARY_PATH@",
         "api_version": "1.4.0",
         "implementation_version": "1",
-        "description": "Defers deallocation of sparse-bound resources and coalesces sparse memory binds",
+        "description": "Vulkan tuning layer: dynamic VRR hardware frame pacer and sparse binding cache",
         "functions": {
             "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
             "vkGetDeviceProcAddr": "vkGetDeviceProcAddr",
             "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
         },
         "disable_environment": {
-            "SPARSE_DELAY_DISABLE": "1"
+            "VK_TUNING_DISABLE": "1"
         }
     }
 }

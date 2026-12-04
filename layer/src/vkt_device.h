@@ -1,4 +1,4 @@
-// sd_device.h -- per-device state and the deferred deallocation policy.
+// vkt_device.h -- per-device state and the deferred deallocation policy.
 #pragma once
 
 #include <atomic>
@@ -14,22 +14,15 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 
-#include "sd_clock.h"
-#include "sd_config.h"
-#include "sd_driver.h"
-#include "sd_tracker.h"
+#include "vkt_clock.h"
+#include "vkt_config.h"
+#include "vkt_constants.h"
+#include "vkt_driver.h"
+#include "vkt_swapchain.h"
+#include "vkt_tracker.h"
+#include "vkt_util.h"
 
-namespace sdelay {
-
-// Default VkMemoryPriorityAllocateInfoEXT::priority when omitted is 0.5f.
-inline constexpr uint32_t kDefaultPriorityBits = 0x3F000000u;
-
-inline uint32_t priorityToBits(float priority) {
-    const float canonical = (priority == 0.0f) ? 0.0f : priority;
-    uint32_t bits = 0;
-    std::memcpy(&bits, &canonical, sizeof(bits));
-    return bits;
-}
+namespace vktuning {
 
 struct MemoryRec {
     VkDeviceMemory handle = VK_NULL_HANDLE;
@@ -202,6 +195,7 @@ struct DeviceState : public MemRefSink {
     DriverFns drv;
     PFN_vkGetDeviceProcAddr nextGDPA = nullptr;
     std::vector<QueueKind> queueFamilyKinds;
+    std::vector<bool> queueFamilyCanTimestamp;
 
     // Read-mostly flags isolated from mutable locks and counters.
     alignas(64) std::atomic<bool> sparseActive{false};
@@ -266,6 +260,7 @@ struct DeviceState : public MemRefSink {
     // Presents seen, one per frame; drives the periodic statistics line.
     std::atomic<uint64_t> frames{0};
     Stats stats;
+    PacerDeviceState pacer;
 
     void attachMemory(uint64_t key) override;
     void detachMemory(uint64_t key) override;
@@ -292,14 +287,10 @@ void dFreeMemory(DeviceState* ds, VkDeviceMemory memory, const VkAllocationCallb
 VkResult dMapMemory(DeviceState* ds, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
                     VkMemoryMapFlags flags, void** ppData);
 void dUnmapMemory(DeviceState* ds, VkDeviceMemory memory);
-#ifdef VK_KHR_map_memory2
 VkResult dMapMemory2(DeviceState* ds, const VkMemoryMapInfoKHR* info, void** ppData,
                      bool preferKHR);
 VkResult dUnmapMemory2(DeviceState* ds, const VkMemoryUnmapInfoKHR* info, bool preferKHR);
-#endif
-#ifdef VK_EXT_pageable_device_local_memory
 void dSetDeviceMemoryPriorityEXT(DeviceState* ds, VkDeviceMemory memory, float priority);
-#endif
 VkResult dCreateImage(DeviceState* ds, const VkImageCreateInfo* ci,
                       const VkAllocationCallbacks* alloc, VkImage* out);
 void dDestroyImage(DeviceState* ds, VkImage image, const VkAllocationCallbacks* alloc);
@@ -311,4 +302,4 @@ VkResult dQueueBindSparse(DeviceState* ds, VkQueue queue, int clockSlot, uint32_
 // Submits the retained unbinds the budget can no longer hold, on `queue`.
 void releaseRetained(DeviceState* ds, VkQueue queue, int clockSlot);
 
-} // namespace sdelay
+} // namespace vktuning

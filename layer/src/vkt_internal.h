@@ -1,4 +1,4 @@
-// sd_internal.h -- helpers shared between implementation files.
+// vkt_internal.h -- helpers shared between implementation files.
 //
 // Lock order: device (mtx) -> trackerMap (trackerMtx) -> resource (tracker mtx) -> memory (memMtx).
 // SafetyClock locks (queuesMtx_ -> QueueProbe::mtx) are leaf locks.
@@ -7,10 +7,10 @@
 #include <cstdint>
 #include <vulkan/vulkan.h>
 
-#include "sd_device.h"
-#include "sd_tracker.h"
+#include "vkt_device.h"
+#include "vkt_tracker.h"
 
-namespace sdelay {
+namespace vktuning {
 
 // Records that a sparse bind uses this memory.  Caller holds memMtx.
 void markSparseLocked(DeviceState* ds, VkDeviceMemory memory);
@@ -31,4 +31,4 @@ void releaseAllPendingLocked(DeviceState* ds);
 void collectReadyResDestroysLocked(DeviceState* ds, std::vector<DeferredResDestroy>& out);
 void destroyDeferredResources(DeviceState* ds, std::vector<DeferredResDestroy>& ready);
 
-} // namespace sdelay
+} // namespace vktuning

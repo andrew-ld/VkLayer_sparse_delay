@@ -1,9 +1,66 @@
-// sd_tracker.cpp -- per-resource sparse binding tracker with record compaction.
-#include "sd_tracker.h"
+// vkt_tracker.cpp -- per-resource sparse binding tracker with record compaction.
+#include "vkt_tracker.h"
 
 #include <algorithm>
 
-namespace sdelay {
+#include "vkt_constants.h"
+
+namespace vktuning {
+
+namespace {
+
+uint32_t mipDim(uint32_t base, uint32_t mip) {
+    if (mip >= 32) return 1u;
+    const uint32_t v = base >> mip;
+    return v ? v : 1u;
+}
+
+struct TileBox {
+    uint32_t layerBase = 0;
+    uint32_t tilesX = 0;
+    uint32_t plane = 0;
+    int64_t tx0 = 0, ty0 = 0, tz0 = 0;
+    int64_t tx1 = 0, ty1 = 0, tz1 = 0;
+
+    uint32_t rowBase(int64_t ty, int64_t tz) const {
+        return layerBase + uint32_t(tz * plane + ty * tilesX);
+    }
+
+    template <typename Fn> void forEach(Fn&& fn) const {
+        for (int64_t tz = tz0; tz < tz1; ++tz) {
+            for (int64_t ty = ty0; ty < ty1; ++ty) {
+                const uint32_t row = rowBase(ty, tz);
+                for (int64_t tx = tx0; tx < tx1; ++tx)
+                    fn(row + uint32_t(tx), tx, ty, tz);
+            }
+        }
+    }
+
+    template <typename Pred> bool allOf(Pred&& pred) const {
+        for (int64_t tz = tz0; tz < tz1; ++tz) {
+            for (int64_t ty = ty0; ty < ty1; ++ty) {
+                const uint32_t row = rowBase(ty, tz);
+                for (int64_t tx = tx0; tx < tx1; ++tx) {
+                    if (!pred(row + uint32_t(tx), tx, ty, tz)) return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+
+bool tileFullyCovered(const MipLayout& ml, VkExtent3D gran, int64_t x0, int64_t y0, int64_t z0,
+                      int64_t x1, int64_t y1, int64_t z1, int64_t tx, int64_t ty, int64_t tz) {
+    const int64_t px0 = tx * int64_t(gran.width);
+    const int64_t px1 = std::min<int64_t>(int64_t(ml.width), px0 + int64_t(gran.width));
+    const int64_t py0 = ty * int64_t(gran.height);
+    const int64_t py1 = std::min<int64_t>(int64_t(ml.height), py0 + int64_t(gran.height));
+    const int64_t pz0 = tz * int64_t(gran.depth);
+    const int64_t pz1 = std::min<int64_t>(int64_t(ml.depth), pz0 + int64_t(gran.depth));
+    return px0 >= x0 && px1 <= x1 && py0 >= y0 && py1 <= y1 && pz0 >= z0 && pz1 <= z1;
+}
+
+} // namespace
 
 bool BindRecord::operator==(const BindRecord& o) const {
     return memory == o.memory && memoryOffset == o.memoryOffset &&
@@ -11,12 +68,6 @@ bool BindRecord::operator==(const BindRecord& o) const {
            oz == o.oz && ew == o.ew && eh == o.eh && ed == o.ed && aspectMask == o.aspectMask &&
            mipLevel == o.mipLevel && arrayLayer == o.arrayLayer && flags == o.flags &&
            isImageRegion == o.isImageRegion;
-}
-
-static inline uint32_t mipDim(uint32_t base, uint32_t mip) {
-    if (mip >= 32) return 1u;
-    uint32_t v = base >> mip;
-    return v ? v : 1u;
 }
 
 void Tracker::initBuffer(VkBuffer b, VkDeviceSize size, VkDeviceSize alignment) {
@@ -33,12 +84,12 @@ void Tracker::initBuffer(VkBuffer b, VkDeviceSize size, VkDeviceSize alignment) 
     opaquePages.clear();
     retainedBytes = 0;
 
-    uint64_t numPages = size / pageSize + (size % pageSize != 0 ? 1ull : 0ull);
+    uint64_t numPages = divCeilU64(size, pageSize);
     // On drivers with small buffer alignment (e.g. 4 KiB), fall back to 64 KiB
     // pages for huge virtual buffers rather than disabling tracking outright.
     if (numPages > kMaxTrackedPages && pageSize < kBufferPageSize) {
         pageSize = kBufferPageSize;
-        numPages = size / pageSize + (size % pageSize != 0 ? 1ull : 0ull);
+        numPages = divCeilU64(size, pageSize);
     }
     if (numPages == 0 || numPages > kMaxTrackedPages) {
         trackingEnabled = false;
@@ -83,9 +134,9 @@ void Tracker::initImage(VkImage img, VkExtent3D extent, uint32_t mipLevels, uint
         l.width = mipDim(extent.width, m);
         l.height = mipDim(extent.height, m);
         l.depth = mipDim(extent.depth, m);
-        l.tilesX = uint32_t((uint64_t(l.width) + gran.width - 1) / gran.width);
-        l.tilesY = uint32_t((uint64_t(l.height) + gran.height - 1) / gran.height);
-        l.tilesZ = uint32_t((uint64_t(l.depth) + gran.depth - 1) / gran.depth);
+        l.tilesX = uint32_t(divCeilU64(l.width, gran.width));
+        l.tilesY = uint32_t(divCeilU64(l.height, gran.height));
+        l.tilesZ = uint32_t(divCeilU64(l.depth, gran.depth));
         const uint64_t mipTiles = uint64_t(l.tilesX) * uint64_t(l.tilesY) * uint64_t(l.tilesZ);
         if (mipTiles == 0 || base + mipTiles > kMaxTrackedPages) {
             trackingEnabled = false;
@@ -111,12 +162,9 @@ void Tracker::initImage(VkImage img, VkExtent3D extent, uint32_t mipLevels, uint
 }
 
 size_t Tracker::recordCap() const {
-    size_t cap = pages.size() * 2 + 256;
-    if (cap < 8192) cap = 8192;
-    constexpr size_t hardCap = size_t(1) << 18;
-    static_assert(hardCap < kRecUnknown, "recordCap hardCap must fit in packed PageState");
-    if (cap > hardCap) cap = hardCap;
-    return cap;
+    static_assert(kTrackerRecordHardCap < kRecUnknown,
+                  "kTrackerRecordHardCap must fit in packed PageState");
+    return std::clamp<size_t>(pages.size() * 2 + 256, 8192, kTrackerRecordHardCap);
 }
 
 uint64_t Tracker::hashRecord(const BindRecord& r) {
@@ -131,7 +179,7 @@ uint64_t Tracker::hashRecord(const BindRecord& r) {
                               (uint64_t(r.aspectMask) << 32) | r.mipLevel,
                               (uint64_t(r.arrayLayer) << 32) | r.flags,
                               r.isImageRegion ? 1ull : 0ull};
-    return hashBytes(0x9e3779b97f4a7c15ull, key, sizeof(key));
+    return hashBytes(kGoldenHashSeed, key, sizeof(key));
 }
 
 void Tracker::tableGrow(size_t expected) {
@@ -235,9 +283,9 @@ bool Tracker::imageMatches(const BindRecord& rec, const BindRecord& cand, int64_
     const int64_t rtx0 = rec.ox / int64_t(gran.width);
     const int64_t rty0 = rec.oy / int64_t(gran.height);
     const int64_t rtz0 = rec.oz / int64_t(gran.depth);
-    const int64_t rTilesX = (int64_t(rec.ew) + int64_t(gran.width) - 1) / int64_t(gran.width);
-    const int64_t rTilesY = (int64_t(rec.eh) + int64_t(gran.height) - 1) / int64_t(gran.height);
-    const int64_t rTilesZ = (int64_t(rec.ed) + int64_t(gran.depth) - 1) / int64_t(gran.depth);
+    const int64_t rTilesX = int64_t(divCeilU64(rec.ew, gran.width));
+    const int64_t rTilesY = int64_t(divCeilU64(rec.eh, gran.height));
+    const int64_t rTilesZ = int64_t(divCeilU64(rec.ed, gran.depth));
     if (tx < rtx0 || tx >= rtx0 + rTilesX || ty < rty0 || ty >= rty0 + rTilesY || tz < rtz0 ||
         tz >= rtz0 + rTilesZ) {
         return false;
@@ -272,12 +320,7 @@ void Tracker::emitRetains(uint32_t p0, uint32_t p1, std::vector<RetainEvent>& ou
         while (q < p1 && !pages[q].pendingUnbind() && pages[q].record() == rec)
             q++;
         if (records[rec].memory != VK_NULL_HANDLE) {
-            RetainEvent ev;
-            ev.trackerId = id;
-            ev.expected = records[rec];
-            ev.firstPage = p;
-            ev.pageCount = q - p;
-            out.push_back(ev);
+            out.push_back(RetainEvent{id, records[rec], p, q - p});
         }
         p = q;
     }
@@ -286,32 +329,26 @@ void Tracker::emitRetains(uint32_t p0, uint32_t p1, std::vector<RetainEvent>& ou
 bool Tracker::filterBuffer(const VkSparseMemoryBind& bind, std::vector<RetainEvent>& retainOut,
                            bool noDefer) {
     if (bind.size == 0) return false;
-    if (!trackingEnabled || pages.empty()) {
+    if (!trackingEnabled || pages.empty() || bind.resourceOffset >= bufferSize) {
         noteUntrackedBind(bind.memory);
         return false;
     }
 
     const VkDeviceSize start = bind.resourceOffset;
-    if (start >= bufferSize) {
-        noteUntrackedBind(bind.memory);
-        return false;
-    }
-    const VkDeviceSize clampedSize = std::min(bind.size, bufferSize - start);
-    const VkDeviceSize end = start + clampedSize;
+    const VkDeviceSize end = start + std::min(bind.size, bufferSize - start);
     if (end <= start) return false;
 
     const uint32_t p0 = uint32_t(start / pageSize);
-    uint32_t p1 = uint32_t(end / pageSize + (end % pageSize != 0 ? 1ull : 0ull));
-    if (p1 > pages.size()) p1 = uint32_t(pages.size());
+    const uint32_t p1 =
+        std::min<uint32_t>(uint32_t(divCeilU64(end, pageSize)), uint32_t(pages.size()));
     if (p0 >= p1) {
         noteUntrackedBind(bind.memory);
         return false;
     }
 
     const bool pageAligned = (start % pageSize) == 0 && (end % pageSize) == 0;
-
-    bool redundant = pageAligned;
-    if (redundant) {
+    if (pageAligned) {
+        bool redundant = true;
         for (uint32_t p = p0; p < p1; ++p) {
             const uint32_t r = pages[p].record();
             if (r == kRecUnknown || !bufferMatches(records[r], bind, p)) {
@@ -319,15 +356,15 @@ bool Tracker::filterBuffer(const VkSparseMemoryBind& bind, std::vector<RetainEve
                 break;
             }
         }
-    }
-    if (redundant) {
-        if (retainedBytes != 0 || noDefer) {
-            for (uint32_t p = p0; p < p1; ++p) {
-                setPendingUnbind(p, false);
-                if (noDefer) pages[p].setNoDefer(true);
+        if (redundant) {
+            if (retainedBytes != 0 || noDefer) {
+                for (uint32_t p = p0; p < p1; ++p) {
+                    setPendingUnbind(p, false);
+                    if (noDefer) pages[p].setNoDefer(true);
+                }
             }
+            return true;
         }
-        return true;
     }
 
     if (deferUnbind && bind.memory == VK_NULL_HANDLE && pageAligned) {
@@ -406,11 +443,7 @@ void Tracker::tileGeometry(uint32_t mip, uint32_t x, uint32_t y, uint32_t z, VkO
     const uint32_t ox = x * gran.width;
     const uint32_t oy = y * gran.height;
     const uint32_t oz = z * gran.depth;
-    if (origin) {
-        origin->x = int32_t(ox);
-        origin->y = int32_t(oy);
-        origin->z = int32_t(oz);
-    }
+    if (origin) *origin = VkOffset3D{int32_t(ox), int32_t(oy), int32_t(oz)};
     if (extent) {
         extent->width = std::max(1u, std::min(gran.width, ml.width - ox));
         extent->height = std::max(1u, std::min(gran.height, ml.height - oy));
@@ -421,16 +454,14 @@ void Tracker::tileGeometry(uint32_t mip, uint32_t x, uint32_t y, uint32_t z, VkO
 VkOffset3D Tracker::tileOrigin(uint32_t page) const {
     uint32_t m, l, x, y, z;
     VkOffset3D o{0, 0, 0};
-    if (!decodeTile(page, &m, &l, &x, &y, &z)) return o;
-    tileGeometry(m, x, y, z, &o, nullptr);
+    if (decodeTile(page, &m, &l, &x, &y, &z)) tileGeometry(m, x, y, z, &o, nullptr);
     return o;
 }
 
 VkExtent3D Tracker::tileExtent(uint32_t page) const {
     uint32_t m, l, x, y, z;
     VkExtent3D e{1, 1, 1};
-    if (!decodeTile(page, &m, &l, &x, &y, &z)) return e;
-    tileGeometry(m, x, y, z, nullptr, &e);
+    if (decodeTile(page, &m, &l, &x, &y, &z)) tileGeometry(m, x, y, z, nullptr, &e);
     return e;
 }
 
@@ -455,16 +486,17 @@ bool Tracker::filterImage(const VkSparseImageMemoryBind& bind, std::vector<Retai
     const int64_t y1 = y0 + int64_t(bind.extent.height);
     const int64_t z1 = z0 + int64_t(bind.extent.depth);
 
-    const int64_t tx0 = std::max<int64_t>(0, x0 / int64_t(gran.width));
-    const int64_t ty0 = std::max<int64_t>(0, y0 / int64_t(gran.height));
-    const int64_t tz0 = std::max<int64_t>(0, z0 / int64_t(gran.depth));
-    const int64_t tx1 =
-        std::min<int64_t>(ml.tilesX, (x1 + int64_t(gran.width) - 1) / int64_t(gran.width));
-    const int64_t ty1 =
-        std::min<int64_t>(ml.tilesY, (y1 + int64_t(gran.height) - 1) / int64_t(gran.height));
-    const int64_t tz1 =
-        std::min<int64_t>(ml.tilesZ, (z1 + int64_t(gran.depth) - 1) / int64_t(gran.depth));
-    if (tx0 >= tx1 || ty0 >= ty1 || tz0 >= tz1) {
+    TileBox box{};
+    box.layerBase = layer * perLayerTiles + ml.pageBase;
+    box.tilesX = ml.tilesX;
+    box.plane = ml.tilesX * ml.tilesY;
+    box.tx0 = std::max<int64_t>(0, x0 / int64_t(gran.width));
+    box.ty0 = std::max<int64_t>(0, y0 / int64_t(gran.height));
+    box.tz0 = std::max<int64_t>(0, z0 / int64_t(gran.depth));
+    box.tx1 = std::min<int64_t>(ml.tilesX, int64_t(divCeilU64(uint64_t(x1), gran.width)));
+    box.ty1 = std::min<int64_t>(ml.tilesY, int64_t(divCeilU64(uint64_t(y1), gran.height)));
+    box.tz1 = std::min<int64_t>(ml.tilesZ, int64_t(divCeilU64(uint64_t(z1), gran.depth)));
+    if (box.tx0 >= box.tx1 || box.ty0 >= box.ty1 || box.tz0 >= box.tz1) {
         noteUntrackedBind(bind.memory);
         return false;
     }
@@ -484,77 +516,47 @@ bool Tracker::filterImage(const VkSparseImageMemoryBind& bind, std::vector<Retai
     cand.ed = bind.extent.depth;
     cand.flags = bind.flags;
 
-    const uint32_t layerBase = layer * perLayerTiles + ml.pageBase;
-    const uint32_t plane = ml.tilesX * ml.tilesY;
-
-    // Exact condition for every tile in [tx0,tx1) x [ty0,ty1) x [tz0,tz1) to be
-    // completely covered by the bind region (including clamped edge tiles).
+    // Exact condition for every tile in box to be completely covered (including clamped edges).
     const bool allFull =
-        (tx0 * int64_t(gran.width) >= x0) &&
-        (std::min<int64_t>(int64_t(ml.width), tx1 * int64_t(gran.width)) <= x1) &&
-        (ty0 * int64_t(gran.height) >= y0) &&
-        (std::min<int64_t>(int64_t(ml.height), ty1 * int64_t(gran.height)) <= y1) &&
-        (tz0 * int64_t(gran.depth) >= z0) &&
-        (std::min<int64_t>(int64_t(ml.depth), tz1 * int64_t(gran.depth)) <= z1);
+        (box.tx0 * int64_t(gran.width) >= x0) &&
+        (std::min<int64_t>(int64_t(ml.width), box.tx1 * int64_t(gran.width)) <= x1) &&
+        (box.ty0 * int64_t(gran.height) >= y0) &&
+        (std::min<int64_t>(int64_t(ml.height), box.ty1 * int64_t(gran.height)) <= y1) &&
+        (box.tz0 * int64_t(gran.depth) >= z0) &&
+        (std::min<int64_t>(int64_t(ml.depth), box.tz1 * int64_t(gran.depth)) <= z1);
 
-    const int64_t cTilesX = tx1 - tx0;
-    const int64_t cTilesY = ty1 - ty0;
-    bool redundant = allFull;
-    for (int64_t tz = tz0; tz < tz1 && redundant; ++tz)
-        for (int64_t ty = ty0; ty < ty1 && redundant; ++ty) {
-            const uint32_t row = layerBase + uint32_t(tz * plane + ty * ml.tilesX);
-            for (int64_t tx = tx0; tx < tx1; ++tx) {
-                const uint32_t r = pages[row + uint32_t(tx)].record();
-                if (r == kRecUnknown ||
-                    (!(records[r] == cand) && !imageMatches(records[r], cand, tx0, ty0, tz0,
-                                                            cTilesX, cTilesY, tx, ty, tz))) {
-                    redundant = false;
-                    break;
-                }
-            }
-        }
-    if (redundant) {
+    const int64_t cTilesX = box.tx1 - box.tx0;
+    const int64_t cTilesY = box.ty1 - box.ty0;
+    if (allFull && box.allOf([&](uint32_t idx, int64_t tx, int64_t ty, int64_t tz) {
+            const uint32_t r = pages[idx].record();
+            return r != kRecUnknown &&
+                   (records[r] == cand || imageMatches(records[r], cand, box.tx0, box.ty0, box.tz0,
+                                                       cTilesX, cTilesY, tx, ty, tz));
+        })) {
         if (retainedBytes != 0 || noDefer) {
-            for (int64_t tz = tz0; tz < tz1; ++tz)
-                for (int64_t ty = ty0; ty < ty1; ++ty) {
-                    const uint32_t row = layerBase + uint32_t(tz * plane + ty * ml.tilesX);
-                    for (int64_t tx = tx0; tx < tx1; ++tx) {
-                        const uint32_t idx = row + uint32_t(tx);
-                        setPendingUnbind(idx, false);
-                        if (noDefer) pages[idx].setNoDefer(true);
-                    }
-                }
+            box.forEach([&](uint32_t idx, int64_t, int64_t, int64_t) {
+                setPendingUnbind(idx, false);
+                if (noDefer) pages[idx].setNoDefer(true);
+            });
         }
         return true;
     }
 
     if (deferUnbind && bind.memory == VK_NULL_HANDLE && allFull) {
-        bool canRetain = true;
-        for (int64_t tz = tz0; tz < tz1 && canRetain; ++tz)
-            for (int64_t ty = ty0; ty < ty1 && canRetain; ++ty) {
-                const uint32_t row = layerBase + uint32_t(tz * plane + ty * ml.tilesX);
-                for (int64_t tx = tx0; tx < tx1; ++tx) {
-                    const PageState ps = pages[row + uint32_t(tx)];
-                    const uint32_t r = ps.record();
-                    if (r == kRecUnknown || records[r].memory == VK_NULL_HANDLE || ps.noDefer()) {
-                        canRetain = false;
-                        break;
-                    }
+        const bool canRetain = box.allOf([&](uint32_t idx, int64_t, int64_t, int64_t) {
+            const PageState ps = pages[idx];
+            const uint32_t r = ps.record();
+            return r != kRecUnknown && records[r].memory != VK_NULL_HANDLE && !ps.noDefer();
+        });
+        if (canRetain) {
+            for (int64_t tz = box.tz0; tz < box.tz1; ++tz) {
+                for (int64_t ty = box.ty0; ty < box.ty1; ++ty) {
+                    const uint32_t rowStart = box.rowBase(ty, tz) + uint32_t(box.tx0);
+                    emitRetains(rowStart, rowStart + uint32_t(cTilesX), retainOut);
                 }
             }
-        if (canRetain) {
-            for (int64_t tz = tz0; tz < tz1; ++tz)
-                for (int64_t ty = ty0; ty < ty1; ++ty) {
-                    const uint32_t rowStart =
-                        layerBase + uint32_t(tz * plane + ty * ml.tilesX + tx0);
-                    emitRetains(rowStart, rowStart + uint32_t(tx1 - tx0), retainOut);
-                }
-            for (int64_t tz = tz0; tz < tz1; ++tz)
-                for (int64_t ty = ty0; ty < ty1; ++ty) {
-                    const uint32_t row = layerBase + uint32_t(tz * plane + ty * ml.tilesX);
-                    for (int64_t tx = tx0; tx < tx1; ++tx)
-                        setPendingUnbind(row + uint32_t(tx), true);
-                }
+            box.forEach(
+                [&](uint32_t idx, int64_t, int64_t, int64_t) { setPendingUnbind(idx, true); });
             return true;
         }
     }
@@ -562,43 +564,24 @@ bool Tracker::filterImage(const VkSparseImageMemoryBind& bind, std::vector<Retai
     const uint32_t rec = intern(cand);
     if (allFull) {
         if (rec == kRecUnknown) noteUntrackedBind(bind.memory);
-        for (int64_t tz = tz0; tz < tz1; ++tz)
-            for (int64_t ty = ty0; ty < ty1; ++ty) {
-                const uint32_t row = layerBase + uint32_t(tz * plane + ty * ml.tilesX);
-                for (int64_t tx = tx0; tx < tx1; ++tx)
-                    setRecord(row + uint32_t(tx), rec, noDefer);
-            }
+        box.forEach([&](uint32_t idx, int64_t, int64_t, int64_t) { setRecord(idx, rec, noDefer); });
     } else {
-        auto fullyCovered = [&](int64_t tx, int64_t ty, int64_t tz) {
-            const int64_t px0 = tx * int64_t(gran.width);
-            const int64_t px1 = std::min<int64_t>(int64_t(ml.width), px0 + int64_t(gran.width));
-            const int64_t py0 = ty * int64_t(gran.height);
-            const int64_t py1 = std::min<int64_t>(int64_t(ml.height), py0 + int64_t(gran.height));
-            const int64_t pz0 = tz * int64_t(gran.depth);
-            const int64_t pz1 = std::min<int64_t>(int64_t(ml.depth), pz0 + int64_t(gran.depth));
-            return px0 >= x0 && px1 <= x1 && py0 >= y0 && py1 <= y1 && pz0 >= z0 && pz1 <= z1;
-        };
         bool notedUntracked = false;
-        for (int64_t tz = tz0; tz < tz1; ++tz)
-            for (int64_t ty = ty0; ty < ty1; ++ty) {
-                const uint32_t row = layerBase + uint32_t(tz * plane + ty * ml.tilesX);
-                for (int64_t tx = tx0; tx < tx1; ++tx) {
-                    const uint32_t targetRec = fullyCovered(tx, ty, tz) ? rec : kRecUnknown;
-                    if (targetRec == kRecUnknown && !notedUntracked) {
-                        noteUntrackedBind(bind.memory);
-                        notedUntracked = true;
-                    }
-                    setRecord(row + uint32_t(tx), targetRec, noDefer);
-                }
+        box.forEach([&](uint32_t idx, int64_t tx, int64_t ty, int64_t tz) {
+            const uint32_t targetRec =
+                tileFullyCovered(ml, gran, x0, y0, z0, x1, y1, z1, tx, ty, tz) ? rec : kRecUnknown;
+            if (targetRec == kRecUnknown && !notedUntracked) {
+                noteUntrackedBind(bind.memory);
+                notedUntracked = true;
             }
+            setRecord(idx, targetRec, noDefer);
+        });
     }
     return false;
 }
 
 bool Tracker::filterOpaque(const VkSparseMemoryBind& bind) {
     if (bind.size == 0) return false;
-    constexpr uint64_t kMaxOpaqueBindPages = 4096;
-    constexpr size_t kMaxOpaquePages = 65536;
     if (!isImage || !trackingEnabled || tileByteSize == 0 ||
         (bind.flags & VK_SPARSE_MEMORY_BIND_METADATA_BIT) != 0 ||
         (bind.resourceOffset % tileByteSize) != 0 || (bind.size % tileByteSize) != 0) {
@@ -644,21 +627,18 @@ bool Tracker::filterOpaque(const VkSparseMemoryBind& bind) {
 
 void Tracker::markReleasedTile(uint32_t page, uint32_t mip, uint32_t layer) {
     if (page >= pages.size()) return;
-    const uint32_t rec = internUnboundTile(mip, layer);
-    setRecord(page, rec, false);
+    setRecord(page, internUnboundTile(mip, layer), false);
 }
 
 void Tracker::markReleased(uint32_t page) {
     if (page >= pages.size()) return;
     if (isImage) {
         uint32_t m, l, x, y, z;
-        if (!decodeTile(page, &m, &l, &x, &y, &z)) return;
-        markReleasedTile(page, m, l);
-    } else {
-        const VkDeviceSize fullSize = std::max(bufferSize, VkDeviceSize(pages.size()) * pageSize);
-        const uint32_t rec = internUnboundBuffer(0, fullSize, 0);
-        setRecord(page, rec, false);
+        if (decodeTile(page, &m, &l, &x, &y, &z)) markReleasedTile(page, m, l);
+        return;
     }
+    const VkDeviceSize fullSize = std::max(bufferSize, VkDeviceSize(pages.size()) * pageSize);
+    setRecord(page, internUnboundBuffer(0, fullSize, 0), false);
 }
 
 void Tracker::setPendingUnbind(uint32_t page, bool val) {
@@ -748,4 +728,4 @@ uint32_t Tracker::pagesFor(uint64_t key) const {
     return it == memPages.end() ? 0 : it->second;
 }
 
-} // namespace sdelay
+} // namespace vktuning

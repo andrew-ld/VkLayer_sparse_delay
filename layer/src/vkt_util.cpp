@@ -1,27 +1,26 @@
-// sd_util.cpp -- logging, OS/environment helpers, and small Vulkan helpers.
-#include "sd_util.h"
+// vkt_util.cpp -- logging, OS/clock/ioctl/environment helpers, and small Vulkan helpers.
+#include "vkt_util.h"
 
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-
-#ifdef _WIN32
-#include <process.h>
-#else
+#include <ctime>
+#include <sys/ioctl.h>
 #include <unistd.h>
-#endif
 
-#include "sd_config.h"
+#include "vkt_config.h"
+#include "vkt_constants.h"
 
-namespace sdelay {
+namespace vktuning {
 
 void logMsg(const Config& cfg, const char* fmt, ...) {
     if (!cfg.log) return;
-    char buf[1536];
-    int pos = snprintf(buf, sizeof(buf), "[sparse-delay] ");
+    char buf[2304];
+    int pos = snprintf(buf, sizeof(buf), "[vkLayer_tuning] ");
     if (pos < 0) return;
     if (size_t(pos) < sizeof(buf)) {
         va_list ap;
@@ -37,11 +36,21 @@ void logMsg(const Config& cfg, const char* fmt, ...) {
 }
 
 long currentPid() {
-#ifdef _WIN32
-    return static_cast<long>(_getpid());
-#else
     return static_cast<long>(getpid());
-#endif
+}
+
+uint64_t monoNowNs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * kSec + uint64_t(ts.tv_nsec);
+}
+
+bool drmIoctl(int fd, unsigned long req, void* arg) {
+    int rc = 0;
+    do {
+        rc = ioctl(fd, req, arg);
+    } while (rc == -1 && (errno == EINTR || errno == EAGAIN));
+    return rc == 0;
 }
 
 bool envFlag(const char* name, bool def) {
@@ -64,6 +73,19 @@ uint64_t envU64(const char* name, uint64_t def) {
     return uint64_t(r);
 }
 
+double envDouble(const char* name, double def) {
+    const char* v = getenv(name);
+    if (!v || !*v) return def;
+    while (*v && std::isspace(static_cast<unsigned char>(*v)))
+        ++v;
+    if (*v == '\0') return def;
+    errno = 0;
+    char* end = nullptr;
+    double r = strtod(v, &end);
+    if (end == v || errno == ERANGE || std::isnan(r)) return def;
+    return r;
+}
+
 const char* envStr(const char* name, const char* def) {
     const char* v = getenv(name);
     return (v && *v) ? v : def;
@@ -75,4 +97,4 @@ bool copyAlloc(const VkAllocationCallbacks* src, VkAllocationCallbacks* dst) {
     return true;
 }
 
-} // namespace sdelay
+} // namespace vktuning

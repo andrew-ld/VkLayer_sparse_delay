@@ -1,4 +1,4 @@
-// sd_tracker.h -- per-resource sparse binding state: which memory and offset
+// vkt_tracker.h -- per-resource sparse binding state: which memory and offset
 // every page or tile is bound to.  No Vulkan calls, so it tests without a device.
 #pragma once
 
@@ -7,17 +7,10 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 
-#include "sd_util.h"
+#include "vkt_constants.h"
+#include "vkt_util.h"
 
-namespace sdelay {
-
-constexpr VkDeviceSize kBufferPageSize = 64ull * 1024ull;
-constexpr VkDeviceSize kImageTileEstimate = 64ull * 1024ull;
-constexpr uint32_t kRecMask = 0x3FFFFFFFu;
-constexpr uint32_t kRecUnknown = kRecMask;
-constexpr uint32_t kPageFlagNoDefer = 1u << 30;
-constexpr uint32_t kPageFlagPendingUnbind = 1u << 31;
-constexpr uint64_t kMaxTrackedPages = 1ull << 20; // 1M pages max per resource
+namespace vktuning {
 
 struct BindRecord {
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -195,4 +188,4 @@ private:
     uint32_t tableMask = 0;
 };
 
-} // namespace sdelay
+} // namespace vktuning
