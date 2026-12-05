@@ -120,6 +120,7 @@ private:
     std::atomic<uint64_t> droppedSubmits_{0};
 
     std::mutex mtx_;
+    bool destroyed_ = false;
     std::unordered_map<uint64_t, std::shared_ptr<QueueTsContext>> queues_;
 };
 

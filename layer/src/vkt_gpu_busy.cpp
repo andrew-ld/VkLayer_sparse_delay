@@ -483,6 +483,7 @@ GpuTimestampTracker::getOrCreateQueueCtx(DeviceState* ds, VkQueue queue, uint32_
     const uint64_t key = keyOf(queue);
     {
         std::lock_guard<std::mutex> lk(mtx_);
+        if (destroyed_) return nullptr;
         auto it = queues_.find(key);
         if (it != queues_.end()) return it->second;
     }
@@ -498,6 +499,10 @@ GpuTimestampTracker::getOrCreateQueueCtx(DeviceState* ds, VkQueue queue, uint32_
     }
 
     std::lock_guard<std::mutex> lk(mtx_);
+    if (destroyed_) {
+        ctx->destroy(ds);
+        return nullptr;
+    }
     auto [it, inserted] = queues_.emplace(key, ctx);
     if (!inserted) {
         ctx->destroy(ds);
@@ -520,11 +525,16 @@ VkResult GpuTimestampTracker::submitV1(DeviceState* ds, VkQueue queue, uint32_t 
         return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
 
     std::shared_ptr<QueueTsContext> ctx = getOrCreateQueueCtx(ds, queue, queueFamily);
-    if (!ctx || !ctx->ready) return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
+    if (!ctx) return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
 
-    std::lock_guard<std::mutex> lk(ctx->mtx);
+    std::unique_lock<std::mutex> lk(ctx->mtx);
+    if (!ctx->ready) {
+        lk.unlock();
+        return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
+    }
     if (!ctx->ensureSlotLocked(ds)) {
         droppedSubmits_.fetch_add(1, std::memory_order_relaxed);
+        lk.unlock();
         return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
     }
 
@@ -553,6 +563,7 @@ VkResult GpuTimestampTracker::submitV1(DeviceState* ds, VkQueue queue, uint32_t 
     if (!patchTimelineSignalV1(&lastSub, ctx->timelineSem, sigVal, &sigSems, &sigVals, &patchedTl,
                                &pnextCopies)) {
         droppedSubmits_.fetch_add(1, std::memory_order_relaxed);
+        lk.unlock();
         return ds->drv.QueueSubmit(queue, submitCount, pSubmits, fence);
     }
 
@@ -577,11 +588,16 @@ VkResult GpuTimestampTracker::submitV2(DeviceState* ds, VkQueue queue, uint32_t 
         return fn(queue, submitCount, pSubmits, fence);
 
     std::shared_ptr<QueueTsContext> ctx = getOrCreateQueueCtx(ds, queue, queueFamily);
-    if (!ctx || !ctx->ready) return fn(queue, submitCount, pSubmits, fence);
+    if (!ctx) return fn(queue, submitCount, pSubmits, fence);
 
-    std::lock_guard<std::mutex> lk(ctx->mtx);
+    std::unique_lock<std::mutex> lk(ctx->mtx);
+    if (!ctx->ready) {
+        lk.unlock();
+        return fn(queue, submitCount, pSubmits, fence);
+    }
     if (!ctx->ensureSlotLocked(ds)) {
         droppedSubmits_.fetch_add(1, std::memory_order_relaxed);
+        lk.unlock();
         return fn(queue, submitCount, pSubmits, fence);
     }
 
@@ -653,6 +669,7 @@ void GpuTimestampTracker::destroy(DeviceState* ds) {
     std::vector<std::shared_ptr<QueueTsContext>> toDestroy;
     {
         std::lock_guard<std::mutex> lk(mtx_);
+        destroyed_ = true;
         toDestroy.reserve(queues_.size());
         for (auto& kv : queues_)
             if (kv.second) toDestroy.push_back(std::move(kv.second));

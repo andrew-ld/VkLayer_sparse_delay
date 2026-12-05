@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <vulkan/vulkan.h>
 
 #include "vkt_config.h"
@@ -71,16 +72,22 @@ struct CalibratedClock {
 
 // Hybrid absolute-time sleeper: clock_nanosleep(TIMER_ABSTIME) for the coarse wait,
 // followed by an adaptive busy-wait spin tail with cpuPause() for microsecond precision.
-struct AdaptiveSleeper {
-    uint64_t baseSpinNs = kDefaultPaceSpinUs * kUs;
-    uint64_t currentSpinNs = kDefaultPaceSpinUs * kUs;
-    uint64_t emaOvershootNs = kSleeperDefaultOvershootNs;
-
+// Thread-safe: state updates are guarded by mtx_ while sleeping/spinning runs lock-free.
+class AdaptiveSleeper {
+public:
     void configure(uint64_t spinUs);
     void sleepUntil(uint64_t targetNs, const std::atomic<bool>* cancel = nullptr);
 
     // Pure math helper exposed for deterministic host unit tests.
     void recordSleepOvershoot(uint64_t overshootNs);
+
+    uint64_t observedSpinNs() const;
+
+private:
+    mutable std::mutex mtx_;
+    uint64_t baseSpinNs_ = kDefaultPaceSpinUs * kUs;
+    uint64_t currentSpinNs_ = kDefaultPaceSpinUs * kUs;
+    uint64_t emaOvershootNs_ = kSleeperDefaultOvershootNs;
 };
 
 struct ScheduleDecision {

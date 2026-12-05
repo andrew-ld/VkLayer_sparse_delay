@@ -693,11 +693,12 @@ VkResult dQueuePresentKHR(DeviceState* ds, VkQueue queue, const VkPresentInfoKHR
 
     for (uint32_t i = 0; i < count; ++i) {
         SwapchainState* sc = scs[i].get();
-        std::lock_guard<std::mutex> lk(sc->mtx);
+        std::unique_lock<std::mutex> lk(sc->mtx);
         bool vrrStillActive = true;
         drainDriverTimingsLocked(ds, sc, nowNs, &vrrStillActive);
         if (!vrrStillActive) {
             applyVrrStateLocked(ds, sc, false, nowNs);
+            lk.unlock();
             cancelScheduledPresents(scs, scheduledDriverIds, i);
             return ds->drv.QueuePresentKHR(queue, pPresentInfo);
         }
@@ -762,13 +763,14 @@ VkResult dWaitForPresent2KHR(DeviceState* ds, VkSwapchainKHR swapchain,
     std::shared_ptr<SwapchainState> sc = findSwapchain(ds, swapchain);
     if (!sc) return ds->drv.WaitForPresent2KHR(ds->device, swapchain, pPresentWait2Info);
 
+    bool vrrActive = false;
     uint64_t driverId = pPresentWait2Info->presentId;
     {
         std::lock_guard<std::mutex> lk(sc->mtx);
-        if (!sc->pacer.isVrrActive())
-            return ds->drv.WaitForPresent2KHR(ds->device, swapchain, pPresentWait2Info);
-        driverId = mapAppToDriverIdLocked(sc.get(), pPresentWait2Info->presentId);
+        vrrActive = sc->pacer.isVrrActive();
+        if (vrrActive) driverId = mapAppToDriverIdLocked(sc.get(), pPresentWait2Info->presentId);
     }
+    if (!vrrActive) return ds->drv.WaitForPresent2KHR(ds->device, swapchain, pPresentWait2Info);
 
     const uint64_t callStartNs = monoNowNs();
     VkPresentWait2InfoKHR patched = *pPresentWait2Info;
@@ -802,7 +804,7 @@ VkResult dWaitForPresent2KHR(DeviceState* ds, VkSwapchainKHR swapchain,
     {
         std::lock_guard<std::mutex> lk(sc->mtx);
         if (sc->pacer.isVrrActive()) {
-            sc->pacer.setSpinTailObservedNs(sc->sleeper.currentSpinNs);
+            sc->pacer.setSpinTailObservedNs(sc->sleeper.observedSpinNs());
             sc->pacer.onFrameWake(driverId, nowAfterWait, sleptNs);
         }
     }
@@ -869,10 +871,12 @@ VkResult dGetPastPresentationTimingEXT(
         return ds->drv.GetPastPresentationTimingEXT(ds->device, pPastPresentationTimingInfo,
                                                     pPastPresentationTimingProperties);
 
-    std::lock_guard<std::mutex> lk(sc->mtx);
-    if (!sc->pacer.isVrrActive() && sc->appReplayRing.empty())
+    std::unique_lock<std::mutex> lk(sc->mtx);
+    if (!sc->pacer.isVrrActive() && sc->appReplayRing.empty()) {
+        lk.unlock();
         return ds->drv.GetPastPresentationTimingEXT(ds->device, pPastPresentationTimingInfo,
                                                     pPastPresentationTimingProperties);
+    }
     if (sc->pacer.isVrrActive()) drainDriverTimingsLocked(ds, sc.get(), monoNowNs(), nullptr);
 
     pPastPresentationTimingProperties->timingPropertiesCounter = sc->lastTimingPropertiesCounter;
